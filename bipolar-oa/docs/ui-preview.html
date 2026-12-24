@@ -1,0 +1,936 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bipolar Agent OA · 渐进式全流程协作指挥看板</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    html, body {
+      margin: 0; padding: 0; height: 100%;
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+      background: #ECEFF5; color: #0F172A;
+      -webkit-font-smoothing: antialiased;
+    }
+
+    /* ============ 浅色 Apple Liquid Glass Token ============ */
+    .lg-root {
+      --lg-ambient:
+        radial-gradient(64% 58% at 6% 4%, rgba(186, 220, 255, 0.54) 0%, rgba(186, 220, 255, 0) 68%),
+        radial-gradient(52% 48% at 94% 10%, rgba(221, 214, 254, 0.46) 0%, rgba(221, 214, 254, 0) 66%),
+        radial-gradient(58% 52% at 54% 98%, rgba(186, 244, 252, 0.40) 0%, rgba(186, 244, 252, 0) 70%),
+        #F0F3F9;
+      --lg-proto-bg: rgba(255, 255, 255, 0.80);
+      --lg-sidebar: rgba(255, 255, 255, 0.64);
+      --lg-panel: rgba(255, 255, 255, 0.78);
+      --lg-subpanel: rgba(255, 255, 255, 0.76);
+      --lg-node-bg: rgba(255, 255, 255, 0.92);
+      --lg-node-inner: rgba(15, 23, 42, 0.036);
+      --lg-card-active: #FFFFFF;
+      --lg-seg-bg: rgba(15, 23, 42, 0.055);
+      --lg-seg-active: #FFFFFF;
+      --lg-dot-grid: rgba(15, 23, 42, 0.085);
+      --lg-hover: rgba(15, 23, 42, 0.045);
+      --lg-rim: rgba(255, 255, 255, 0.88);
+      --lg-hair: rgba(15, 23, 42, 0.075);
+      --lg-node-stroke: rgba(15, 23, 42, 0.08);
+      --lg-edge-base: rgba(15, 23, 42, 0.11);
+      --lg-shadow-island: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 12px 34px rgba(15, 23, 42, 0.06);
+      --lg-shadow-item: inset 0 1px 0 rgba(255, 255, 255, 0.95), 0 4px 12px rgba(15, 23, 42, 0.065);
+      --lg-shadow-node: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 10px 28px rgba(15, 23, 42, 0.08), 0 1px 3px rgba(15, 23, 42, 0.04);
+      --lg-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 24px 60px rgba(15, 23, 42, 0.16);
+      --lg-text: #0F172A; --lg-text-2: #475569; --lg-text-3: #64748B;
+      --lg-brand: #2563EB; --lg-brand-grad: linear-gradient(180deg, #3B82F6 0%, #2563EB 100%);
+      --lg-brand-soft: rgba(37, 99, 235, 0.10);
+      --lg-brain: #7C3AED; --lg-brain-soft: rgba(124, 58, 237, 0.12);
+      --lg-agent: #0284C7; --lg-agent-soft: rgba(2, 132, 199, 0.11);
+      --lg-warn: #B45309; --lg-warn-soft: rgba(245, 158, 11, 0.15);
+      --lg-danger: #DC2626; --lg-danger-soft: rgba(239, 68, 68, 0.13);
+      --lg-ok: #15803D; --lg-ok-soft: rgba(22, 163, 74, 0.13);
+      --lg-mono: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, monospace;
+
+      display: flex; flex-direction: column;
+      height: 100vh; width: 100%;
+      color: var(--lg-text); font-size: 14px; line-height: 1.5;
+    }
+
+    /* ============ 暗夜液态玻璃指挥台 ============ */
+    .lg-root.dark-mode {
+      --lg-ambient:
+        radial-gradient(60% 55% at 10% 6%, rgba(59, 130, 246, 0.24) 0%, rgba(59, 130, 246, 0) 68%),
+        radial-gradient(50% 48% at 90% 14%, rgba(139, 92, 246, 0.24) 0%, rgba(139, 92, 246, 0) 68%),
+        radial-gradient(55% 48% at 52% 96%, rgba(14, 165, 233, 0.18) 0%, rgba(14, 165, 233, 0) 70%),
+        #070B14;
+      --lg-proto-bg: rgba(13, 19, 34, 0.86);
+      --lg-sidebar: rgba(17, 24, 39, 0.62);
+      --lg-panel: rgba(15, 23, 42, 0.68);
+      --lg-subpanel: rgba(20, 29, 49, 0.74);
+      --lg-node-bg: rgba(22, 32, 54, 0.88);
+      --lg-node-inner: rgba(255, 255, 255, 0.048);
+      --lg-card-active: rgba(34, 48, 78, 0.94);
+      --lg-seg-bg: rgba(255, 255, 255, 0.07);
+      --lg-seg-active: rgba(255, 255, 255, 0.16);
+      --lg-dot-grid: rgba(148, 163, 184, 0.14);
+      --lg-hover: rgba(255, 255, 255, 0.06);
+      --lg-rim: rgba(255, 255, 255, 0.13);
+      --lg-hair: rgba(255, 255, 255, 0.08);
+      --lg-node-stroke: rgba(255, 255, 255, 0.11);
+      --lg-edge-base: rgba(148, 163, 184, 0.22);
+      --lg-shadow-island: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 18px 46px rgba(0, 0, 0, 0.42);
+      --lg-shadow-item: inset 0 1px 0 rgba(255, 255, 255, 0.14), 0 6px 18px rgba(0, 0, 0, 0.30);
+      --lg-shadow-node: inset 0 1px 0 rgba(255, 255, 255, 0.15), 0 14px 36px rgba(0, 0, 0, 0.45);
+      --lg-shadow-float: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 26px 64px rgba(0, 0, 0, 0.65);
+      --lg-text: #F8FAFC; --lg-text-2: #CBD5E1; --lg-text-3: #94A3B8;
+      --lg-brand: #60A5FA; --lg-brand-soft: rgba(96, 165, 250, 0.16);
+      --lg-brain: #A78BFA; --lg-brain-soft: rgba(167, 139, 250, 0.18);
+      --lg-agent: #38BDF8; --lg-agent-soft: rgba(56, 189, 248, 0.16);
+      --lg-warn: #FBBF24; --lg-warn-soft: rgba(251, 191, 36, 0.16);
+      --lg-danger: #F87171; --lg-danger-soft: rgba(248, 113, 113, 0.16);
+      --lg-ok: #4ADE80; --lg-ok-soft: rgba(74, 222, 128, 0.15);
+    }
+
+    .proto-bar {
+      height: 44px; padding: 0 16px; background: var(--lg-proto-bg);
+      backdrop-filter: blur(14px) saturate(160%); -webkit-backdrop-filter: blur(14px) saturate(160%);
+      border-bottom: 1px solid var(--lg-hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12px; flex-shrink: 0;
+    }
+    .proto-badge { display: inline-flex; align-items: center; padding: 3px 10px; border-radius: 999px; background: var(--lg-seg-bg); color: var(--lg-text); font-weight: 600; white-space: nowrap; }
+    .ios-seg { display: inline-flex; align-items: center; padding: 3px; border-radius: 999px; background: var(--lg-seg-bg); gap: 2px; }
+    .ios-seg button {
+      border: none; background: transparent; cursor: pointer; font-family: inherit;
+      padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 500;
+      color: var(--lg-text-2); white-space: nowrap; transition: background 180ms, color 180ms;
+    }
+    .ios-seg button.active { background: var(--lg-seg-active); color: var(--lg-text); box-shadow: var(--lg-shadow-item); }
+
+    .stage-wrap { flex: 1; min-height: 0; background: var(--lg-ambient); display: flex; justify-content: center; overflow: hidden; }
+    .app-shell { width: 100%; height: 100%; padding: 12px; display: flex; gap: 12px; position: relative; overflow: hidden; }
+
+    .tabular { font-variant-numeric: tabular-nums; }
+    .mono { font-family: var(--lg-mono); }
+    .muted { color: var(--lg-text-3); }
+    .sec { color: var(--lg-text-2); }
+    .truncate { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    ::-webkit-scrollbar { width: 5px; height: 5px; }
+    ::-webkit-scrollbar-thumb { background: rgba(148, 163, 184, 0.28); border-radius: 99px; }
+
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      height: 34px; padding: 0 14px; border-radius: 10px; font-size: 13px; font-weight: 500;
+      font-family: inherit; border: 1px solid transparent; cursor: pointer; white-space: nowrap;
+      transition: transform 90ms ease, filter 150ms, opacity 150ms;
+    }
+    .btn:active:not(:disabled) { transform: scale(0.965); }
+    .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+    .btn-sm { height: 29px; padding: 0 11px; font-size: 12px; border-radius: 9px; }
+    .btn-pill { border-radius: 999px; }
+    .btn-primary {
+      background: var(--lg-brand-grad); color: #FFFFFF;
+      border-color: rgba(29, 78, 216, 0.35);
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 4px 14px rgba(37, 99, 235, 0.30);
+    }
+    .btn-primary:hover:not(:disabled) { filter: brightness(1.06); }
+    .btn-brain {
+      background: linear-gradient(180deg, #8B5CF6 0%, #6D28D9 100%); color: #FFFFFF;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.34), 0 4px 14px rgba(124, 58, 237, 0.34);
+    }
+    .btn-warn {
+      background: linear-gradient(180deg, #F59E0B 0%, #D97706 100%); color: #FFFFFF;
+      box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.35), 0 4px 14px rgba(217, 119, 6, 0.32);
+    }
+    .btn-glass { background: var(--lg-node-bg); color: var(--lg-text); border-color: var(--lg-node-stroke); box-shadow: var(--lg-shadow-item); }
+    .btn-ghost { background: transparent; color: var(--lg-text-2); }
+    .btn-ghost:hover { background: var(--lg-hover); color: var(--lg-text); }
+
+    .chip { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 500; line-height: 1.45; white-space: nowrap; }
+    .chip-brain { background: var(--lg-brain-soft); color: var(--lg-brain); }
+    .chip-agent { background: var(--lg-agent-soft); color: var(--lg-agent); }
+    .chip-warn { background: var(--lg-warn-soft); color: var(--lg-warn); }
+    .chip-danger { background: var(--lg-danger-soft); color: var(--lg-danger); }
+    .chip-ok { background: var(--lg-ok-soft); color: var(--lg-ok); }
+    .chip-neutral { background: var(--lg-seg-bg); color: var(--lg-text-2); }
+
+    /* 悬浮玻璃侧栏 */
+    .sidebar-island {
+      width: 196px; flex-shrink: 0; background: var(--lg-sidebar);
+      backdrop-filter: blur(16px) saturate(165%); -webkit-backdrop-filter: blur(16px) saturate(165%);
+      border: 1px solid var(--lg-rim); border-radius: 20px; box-shadow: var(--lg-shadow-island);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .brand-bar { padding: 14px 12px 10px; display: flex; align-items: center; gap: 9px; }
+    .brand-orb {
+      width: 32px; height: 32px; border-radius: 10px; flex-shrink: 0;
+      background: linear-gradient(145deg, #2563EB 0%, #4F46E5 55%, #7C3AED 100%);
+      color: #FFFFFF; font-weight: 700; font-size: 12.5px; display: flex; align-items: center; justify-content: center;
+      box-shadow: inset 0 1px 1px rgba(255, 255, 255, 0.45), 0 6px 16px rgba(59, 130, 246, 0.30);
+    }
+    .nav-body { flex: 1; padding: 6px 8px; }
+    .nav-btn {
+      width: 100%; border: 1px solid transparent; background: transparent;
+      display: flex; align-items: center; gap: 9px; padding: 8px 10px; border-radius: 11px; margin-bottom: 3px;
+      color: var(--lg-text-2); font-size: 13px; font-weight: 500; cursor: pointer; font-family: inherit; text-align: left;
+    }
+    .nav-btn svg { width: 16px; height: 16px; flex-shrink: 0; stroke-width: 1.75; }
+    .nav-btn.active { background: var(--lg-card-active); border-color: var(--lg-rim); color: var(--lg-text); box-shadow: var(--lg-shadow-item); }
+    .nav-btn.active svg { color: var(--lg-brand); }
+    .nav-count { margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px; border-radius: 99px; background: #2563EB; color: #FFF; font-size: 10.5px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; }
+
+    .profile-dock { margin: 0 8px 8px; padding: 8px 9px; border-radius: 13px; background: var(--lg-node-inner); border: 1px solid var(--lg-hair); display: flex; align-items: center; gap: 9px; }
+    .avatar { width: 30px; height: 30px; border-radius: 999px; background: linear-gradient(145deg, #334155, #0F172A); color: #FFF; font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; }
+    .avatar-brain { background: linear-gradient(145deg, #8B5CF6, #6D28D9); box-shadow: 0 4px 12px rgba(124, 58, 237, 0.34); }
+    .avatar-agent { background: linear-gradient(145deg, #38BDF8, #0284C7); border-radius: 10px; box-shadow: 0 4px 12px rgba(2, 132, 199, 0.28); }
+
+    /* 主玻璃工作舱 */
+    .main-island {
+      flex: 1; min-width: 0; min-height: 0; background: var(--lg-panel);
+      backdrop-filter: blur(14px) saturate(150%); -webkit-backdrop-filter: blur(14px) saturate(150%);
+      border: 1px solid var(--lg-rim); border-radius: 20px; box-shadow: var(--lg-shadow-island);
+      display: flex; flex-direction: column; overflow: hidden;
+    }
+    .main-header {
+      height: 54px; flex-shrink: 0; padding: 0 18px; border-bottom: 1px solid var(--lg-hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    }
+    .view-stack { flex: 1; min-height: 0; display: flex; overflow: hidden; }
+    .view-pane { display: none; flex: 1; min-height: 0; overflow: hidden; }
+    .view-pane.active { display: flex; }
+
+    /* ============ 渐进式流转舞台 ============ */
+    .flow-layout { display: flex; width: 100%; height: 100%; overflow: hidden; }
+    .flow-left { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
+
+    /* 顶部进度时间轴 */
+    .phase-bar {
+      padding: 9px 16px; border-bottom: 1px solid var(--lg-hair);
+      display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-shrink: 0;
+      overflow-x: auto;
+    }
+    .phase-dots { display: flex; align-items: center; gap: 4px; }
+    .p-dot {
+      display: inline-flex; align-items: center; gap: 5px;
+      padding: 4px 9px; border-radius: 999px; font-size: 11.5px; font-weight: 500;
+      color: var(--lg-text-3); background: transparent; border: 1px solid transparent;
+      white-space: nowrap; transition: all 240ms;
+    }
+    .p-dot.done { color: var(--lg-ok); }
+    .p-dot.active { background: var(--lg-card-active); color: var(--lg-text); border-color: var(--lg-rim); box-shadow: var(--lg-shadow-item); }
+
+    /* 舞台核心区 */
+    .flow-stage {
+      flex: 1; min-height: 0; overflow: hidden; position: relative;
+      background-image: radial-gradient(var(--lg-dot-grid) 1px, transparent 1px);
+      background-size: 24px 24px;
+      display: flex; align-items: center; justify-content: center; padding: 12px;
+    }
+
+    /* 初始态：居中发布任务玻璃卡（从无到有的起点！） */
+    .launch-overlay {
+      position: absolute; inset: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: center; padding: 20px;
+      transition: opacity 420ms ease, transform 420ms cubic-bezier(0.2, 0.85, 0.25, 1);
+    }
+    .launch-overlay.dismissed { opacity: 0; transform: scale(0.94) translateY(-10px); pointer-events: none; }
+    .launch-card {
+      width: 100%; max-width: 500px;
+      background: var(--lg-node-bg);
+      backdrop-filter: blur(20px) saturate(175%); -webkit-backdrop-filter: blur(20px) saturate(175%);
+      border: 1px solid var(--lg-rim); border-radius: 22px;
+      box-shadow: var(--lg-shadow-float);
+      padding: 24px;
+    }
+    .launch-textarea {
+      width: 100%; min-height: 78px; margin-top: 12px; padding: 12px 14px;
+      border-radius: 14px; border: 1px solid var(--lg-node-stroke);
+      background: var(--lg-node-inner); color: var(--lg-text);
+      font-family: inherit; font-size: 14px; line-height: 1.6; resize: none; outline: none;
+    }
+    .launch-textarea:focus { border-color: rgba(59, 130, 246, 0.45); box-shadow: 0 0 0 3px rgba(59, 130, 246, 0.16); }
+
+    /* 渐进式拓扑画布（820 x 430 自适应缩放） */
+    .flow-board {
+      position: relative; width: 820px; height: 430px; flex-shrink: 0;
+      transform-origin: center center;
+      transition: opacity 400ms ease;
+    }
+    .flow-board.hidden-board { opacity: 0; pointer-events: none; }
+
+    /* SVG 生长式渐变光纤 */
+    .flow-svg { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; overflow: visible; }
+    .fiber-draw {
+      fill: none; stroke-width: 2.5; stroke-linecap: round;
+      stroke-dasharray: 420; stroke-dashoffset: 420;
+      transition: stroke-dashoffset 1.1s cubic-bezier(0.22, 0.85, 0.3, 1), opacity 300ms;
+      opacity: 0;
+    }
+    .fiber-draw.grown { stroke-dashoffset: 0; opacity: 1; }
+    .fiber-draw.done { opacity: 0.48; }
+
+    .fiber-glow {
+      fill: none; stroke-width: 7; stroke-linecap: round;
+      filter: blur(3.5px); opacity: 0; transition: opacity 420ms;
+    }
+    .fiber-glow.show { opacity: 0.34; }
+
+    .packet-orb { opacity: 0; transition: opacity 320ms; }
+    .packet-orb.show { opacity: 1; }
+
+    .edge-badge {
+      position: absolute; transform: translate(-50%, -50%) scale(0.88);
+      padding: 3px 10px; border-radius: 999px;
+      background: var(--lg-node-bg); border: 1px solid var(--lg-node-stroke);
+      box-shadow: var(--lg-shadow-item); font-size: 11px; font-weight: 500;
+      color: var(--lg-text-2); white-space: nowrap; pointer-events: none;
+      opacity: 0; transition: opacity 380ms, transform 380ms cubic-bezier(0.2, 0.85, 0.25, 1), border-color 240ms, color 240ms;
+    }
+    .edge-badge.show { opacity: 1; transform: translate(-50%, -50%) scale(1); }
+    .edge-badge.hot { border-color: rgba(59, 130, 246, 0.45); color: var(--lg-brand); }
+    .edge-badge.brain-hot { border-color: rgba(139, 92, 246, 0.48); color: var(--lg-brain); }
+
+    /* 渐进浮现的液态玻璃节点卡 */
+    .node-card {
+      position: absolute; border-radius: 17px; overflow: hidden;
+      background: var(--lg-node-bg); border: 1px solid var(--lg-rim);
+      box-shadow: var(--lg-shadow-node); cursor: pointer;
+      opacity: 0; transform: translateY(14px) scale(0.93); pointer-events: none;
+      transition: opacity 520ms cubic-bezier(0.2, 0.85, 0.25, 1),
+                  transform 520ms cubic-bezier(0.2, 0.85, 0.25, 1),
+                  box-shadow 260ms, border-color 260ms;
+    }
+    .node-card.visible { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+    .node-card.visible:hover { transform: translateY(-2px) scale(1); }
+    .node-card.selected { box-shadow: var(--lg-shadow-node), 0 0 0 2px rgba(59, 130, 246, 0.55); }
+
+    .node-energy { height: 3px; width: 100%; background: var(--lg-hair); position: relative; overflow: hidden; }
+    .node-energy i { position: absolute; inset: 0; width: 100%; }
+    @keyframes sweep { 0% { transform: translateX(-100%); } 100% { transform: translateX(100%); } }
+    .node-card.st-working .node-energy i { background: linear-gradient(90deg, transparent, #3B82F6, #38BDF8, transparent); animation: sweep 1.6s ease-in-out infinite; }
+    .node-card.is-brain.st-working .node-energy i { background: linear-gradient(90deg, transparent, #8B5CF6, #C084FC, transparent); animation: sweep 1.6s ease-in-out infinite; }
+    .node-card.st-review .node-energy i { background: linear-gradient(90deg, #F59E0B, #FBBF24); }
+    .node-card.st-done .node-energy i { background: linear-gradient(90deg, #10B981, #34D399); }
+
+    .node-inner { padding: 11px 13px 12px; position: relative; }
+    .node-title { font-size: 13px; font-weight: 650; line-height: 1.25; }
+    .node-sub { font-size: 11px; color: var(--lg-text-3); margin-top: 2px; }
+    .node-box {
+      margin-top: 8px; padding: 7px 9px; border-radius: 10px;
+      background: var(--lg-node-inner); border: 1px solid var(--lg-hair);
+      font-size: 11.5px; color: var(--lg-text-2); line-height: 1.48; min-height: 44px;
+    }
+    .node-foot { margin-top: 8px; display: flex; align-items: center; justify-content: space-between; font-size: 11px; color: var(--lg-text-3); }
+
+    /* 老板指令卡片（左侧源头节点，较紧凑） */
+    .boss-node { width: 170px; left: 4px; top: 152px; }
+    /* 总大脑节点 */
+    .brain-node { width: 196px; left: 204px; top: 136px; }
+    /* 设计部 A 节点 */
+    .a-node { width: 196px; left: 428px; top: 136px; }
+    /* 线上经营 B 与 短视频 C 节点 */
+    .b-node { width: 176px; left: 642px; top: 34px; }
+    .c-node { width: 176px; left: 642px; top: 244px; }
+
+    /* 浮动人工确认关口卡（老板确认拉人 / 林知夏审核图稿） */
+    .gate-pill {
+      position: absolute; z-index: 15;
+      padding: 9px 12px; border-radius: 14px;
+      background: var(--lg-node-bg);
+      backdrop-filter: blur(16px); -webkit-backdrop-filter: blur(16px);
+      border: 1px solid rgba(139, 92, 246, 0.45);
+      box-shadow: var(--lg-shadow-float);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px;
+      opacity: 0; transform: translateY(-6px) scale(0.95); pointer-events: none;
+      transition: opacity 320ms, transform 320ms cubic-bezier(0.2, 0.85, 0.25, 1);
+    }
+    .gate-pill.show { opacity: 1; transform: translateY(0) scale(1); pointer-events: auto; }
+    .gate-pill.warn-gate { border-color: rgba(245, 158, 11, 0.50); }
+
+    /* 右侧实时演进日志流（缓慢逐条出现，越看越爽！） */
+    .feed-col {
+      width: 268px; flex-shrink: 0; padding: 12px 12px 12px 0; display: flex;
+    }
+    .sub-glass {
+      flex: 1; min-height: 0; background: var(--lg-subpanel); border: 1px solid var(--lg-rim);
+      border-radius: 16px; box-shadow: var(--lg-shadow-item); display: flex; flex-direction: column; overflow: hidden;
+    }
+    .sub-head { padding: 12px 14px; border-bottom: 1px solid var(--lg-hair); display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600; color: var(--lg-text-2); flex-shrink: 0; }
+    .feed-list { flex: 1; overflow-y: auto; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; }
+    @keyframes logIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
+    .feed-item {
+      padding: 9px 11px; border-radius: 12px; background: var(--lg-node-inner); border: 1px solid var(--lg-hair);
+      font-size: 12px; line-height: 1.5; animation: logIn 320ms ease-out forwards;
+    }
+    .feed-item.brain { border-color: rgba(139, 92, 246, 0.25); }
+    .feed-item.warn { border-color: rgba(245, 158, 11, 0.30); }
+    .feed-item.ok { border-color: rgba(22, 163, 74, 0.28); }
+    .sub-foot { padding: 10px 14px; border-top: 1px solid var(--lg-hair); display: flex; justify-content: space-between; gap: 8px; flex-shrink: 0; }
+
+    /* 聊天室页（自动同步流转过程中产生的真实对话） */
+    .chat-wrap { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .chat-scroll { flex: 1; overflow-y: auto; padding: 18px 22px; }
+    .chat-inner { max-width: 680px; margin: 0 auto; display: flex; flex-direction: column; gap: 13px; }
+    .msg-row { display: flex; gap: 10px; align-items: flex-start; }
+    .msg-bubble { padding: 10px 14px; border-radius: 14px; font-size: 13.5px; line-height: 1.6; background: var(--lg-node-bg); border: 1px solid var(--lg-node-stroke); }
+    .msg-sys { align-self: center; font-size: 12px; color: var(--lg-text-3); background: var(--lg-seg-bg); padding: 4px 12px; border-radius: 999px; }
+
+    .toast-glass {
+      position: absolute; bottom: 16px; left: 50%; transform: translateX(-50%) translateY(14px);
+      background: rgba(15, 23, 42, 0.88); color: #F8FAFC; border: 1px solid rgba(255, 255, 255, 0.14);
+      border-radius: 999px; padding: 8px 16px; font-size: 12.5px; font-weight: 500;
+      opacity: 0; pointer-events: none; z-index: 50; transition: opacity 180ms, transform 200ms; white-space: nowrap;
+    }
+    .toast-glass.show { opacity: 1; pointer-events: auto; transform: translateX(-50%) translateY(0); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+    }
+  </style>
+</head>
+<body>
+<div class="lg-root dark-mode" id="lgRoot">
+  <!-- 顶部控制条（默认暗夜指挥台，可一键切浅色液态玻璃） -->
+  <div class="proto-bar">
+    <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+      <span class="proto-badge">Liquid Glass v5 · 从发令开始渐进推演</span>
+      <span class="muted truncate">输入任务 → 发送总大脑 → 选人确认拉入群 → 逐步派发交接全过程</span>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+      <div class="ios-seg" id="themeSeg">
+        <button data-theme="light">浅色液态玻璃</button>
+        <button class="active" data-theme="dark">暗夜指挥台</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="stage-wrap">
+    <div class="app-shell">
+      <aside class="sidebar-island">
+        <div class="brand-bar">
+          <div class="brand-orb">BA</div>
+          <div style="min-width:0;">
+            <div style="font-size:13.5px;font-weight:650;" class="truncate">Bipolar Agent OA</div>
+            <div style="font-size:10.5px;color:var(--lg-text-3);" class="truncate">智能协同办公平台</div>
+          </div>
+        </div>
+        <nav class="nav-body">
+          <button class="nav-btn active" data-view="flow">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><circle cx="5" cy="12" r="2.5"/><circle cx="19" cy="6" r="2.5"/><circle cx="19" cy="18" r="2.5"/><path d="M7.4 10.9l9.2-3.8M7.4 13.1l9.2 3.8"/></svg>
+            <span>实时流转看板</span>
+          </button>
+          <button class="nav-btn" data-view="chat">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor"><path d="M21 15a3 3 0 0 1-3 3H8l-5 3V6a3 3 0 0 1 3-3h12a3 3 0 0 1 3 3z"/></svg>
+            <span>协作聊天室</span>
+            <span class="nav-count tabular" id="chatCount">0</span>
+          </button>
+        </nav>
+        <div class="profile-dock">
+          <div class="avatar">沈</div>
+          <div style="min-width:0;">
+            <div style="font-size:12.5px;font-weight:600;">沈明远</div>
+            <div style="font-size:10.5px;color:var(--lg-text-3);">老板 · 总大脑主人</div>
+          </div>
+        </div>
+      </aside>
+
+      <main class="main-island">
+        <header class="main-header">
+          <div style="display:flex;align-items:center;gap:10px;min-width:0;">
+            <strong style="font-size:15.5px;" id="headTitle">实时流转看板</strong>
+            <span class="chip chip-neutral" id="headPhaseChip">等待老板发布任务</span>
+          </div>
+          <div style="display:flex;align-items:center;gap:8px;">
+            <button class="btn btn-glass btn-sm btn-pill" id="resetBtn">↺ 重新开始</button>
+            <button class="btn btn-primary btn-sm btn-pill" id="autoPlayBtn">▶ 自动慢放全流程</button>
+          </div>
+        </header>
+
+        <div class="view-stack">
+          <!-- ===== 渐进式流转主舞台 ===== -->
+          <section class="view-pane active" id="view-flow">
+            <div class="flow-layout">
+              <div class="flow-left">
+                <div class="phase-bar">
+                  <div class="phase-dots" id="phaseDots">
+                    <span class="p-dot active" data-p="0">0. 发布任务</span>
+                    <span class="p-dot" data-p="1">1. 总大脑拆解选人</span>
+                    <span class="p-dot" data-p="2">2. 老板确认拉入群</span>
+                    <span class="p-dot" data-p="3">3. 派发设计 A</span>
+                    <span class="p-dot" data-p="4">4. 员工审核放行</span>
+                    <span class="p-dot" data-p="5">5. B/C 并行与对齐</span>
+                  </div>
+                </div>
+
+                <div class="flow-stage" id="flowStage">
+                  <!-- 开局干净聚焦：老板先写任务并发送 -->
+                  <div class="launch-overlay" id="launchOverlay">
+                    <div class="launch-card">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;">
+                        <div style="display:flex;align-items:center;gap:10px;">
+                          <div class="avatar">沈</div>
+                          <div>
+                            <div style="font-size:15px;font-weight:650;">向总大脑发布业务任务</div>
+                            <div style="font-size:12px;color:var(--lg-text-3);">总大脑将自动拆解方案、挑选对应部门 Agent 并提交建群确认</div>
+                          </div>
+                        </div>
+                        <span class="chip chip-brain">★ 总大脑待命</span>
+                      </div>
+                      <textarea class="launch-textarea" id="taskInput">帮我设计并上架一款面向年轻人的冬季轻量羽绒服：需要设计部先出图稿和成本方案，人工确认无误后，由线上经营部准备店铺上架方案、短视频宣传部同步制作推广脚本。</textarea>
+                      <div style="display:flex;align-items:center;justify-content:space-between;margin-top:14px;gap:10px;flex-wrap:wrap;">
+                        <span class="muted" style="font-size:12px;">发送后将缓慢渐进展示选人、拉群、派发与跨部门对接全过程</span>
+                        <div style="display:flex;gap:8px;">
+                          <button class="btn btn-glass btn-sm btn-pill" id="launchAutoBtn">自动慢放演示</button>
+                          <button class="btn btn-primary btn-pill" id="sendToBrainBtn">发送给总大脑 →</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <!-- 渐进生长的 5 节点拓扑画布（老板指令 → 总大脑 → A → B & C） -->
+                  <div class="flow-board hidden-board" id="flowBoard">
+                    <svg class="flow-svg" viewBox="0 0 820 430">
+                      <defs>
+                        <linearGradient id="gBossBrain" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#60A5FA"/><stop offset="100%" stop-color="#8B5CF6"/></linearGradient>
+                        <linearGradient id="gBrainA" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#8B5CF6"/><stop offset="100%" stop-color="#3B82F6"/></linearGradient>
+                        <linearGradient id="gAB" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#3B82F6"/><stop offset="100%" stop-color="#0EA5E9"/></linearGradient>
+                        <linearGradient id="gAC" x1="0%" y1="0%" x2="100%" y2="0%"><stop offset="0%" stop-color="#3B82F6"/><stop offset="100%" stop-color="#06B6D4"/></linearGradient>
+                        <linearGradient id="gBC" x1="0%" y1="0%" x2="0%" y2="100%"><stop offset="0%" stop-color="#0EA5E9"/><stop offset="100%" stop-color="#10B981"/></linearGradient>
+                        <filter id="orbBlur" x="-60%" y="-60%" width="220%" height="220%"><feGaussianBlur stdDeviation="2.5" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+                      </defs>
+
+                      <path id="p-boss-brain" d="M 174 214 C 188 214, 190 214, 204 214" fill="none"/>
+                      <path id="p-brain-a"    d="M 400 214 C 414 214, 414 214, 428 214" fill="none"/>
+                      <path id="p-a-b"        d="M 624 192 C 634 192, 626 106, 642 106" fill="none"/>
+                      <path id="p-a-c"        d="M 624 236 C 634 236, 626 320, 642 320" fill="none"/>
+                      <path id="p-b-c"        d="M 730 182 C 730 212, 730 216, 730 244" fill="none"/>
+
+                      <!-- 柔光层 -->
+                      <use href="#p-boss-brain" id="fg-boss-brain" class="fiber-glow" stroke="url(#gBossBrain)"/>
+                      <use href="#p-brain-a"    id="fg-brain-a"    class="fiber-glow" stroke="url(#gBrainA)"/>
+                      <use href="#p-a-b"        id="fg-a-b"        class="fiber-glow" stroke="url(#gAB)"/>
+                      <use href="#p-a-c"        id="fg-a-c"        class="fiber-glow" stroke="url(#gAC)"/>
+                      <use href="#p-b-c"        id="fg-b-c"        class="fiber-glow" stroke="url(#gBC)"/>
+
+                      <!-- 生长式光纤 -->
+                      <use href="#p-boss-brain" id="fd-boss-brain" class="fiber-draw" stroke="url(#gBossBrain)"/>
+                      <use href="#p-brain-a"    id="fd-brain-a"    class="fiber-draw" stroke="url(#gBrainA)"/>
+                      <use href="#p-a-b"        id="fd-a-b"        class="fiber-draw" stroke="url(#gAB)"/>
+                      <use href="#p-a-c"        id="fd-a-c"        class="fiber-draw" stroke="url(#gAC)"/>
+                      <use href="#p-b-c"        id="fd-b-c"        class="fiber-draw" stroke="url(#gBC)"/>
+
+                      <!-- 沿光纤奔跑的数据光核 -->
+                      <circle id="o-boss-brain" class="packet-orb" r="3.8" fill="#A78BFA" filter="url(#orbBlur)"><animateMotion dur="1.3s" repeatCount="indefinite"><mpath href="#p-boss-brain"/></animateMotion></circle>
+                      <circle id="o-brain-a"    class="packet-orb" r="4"   fill="#60A5FA" filter="url(#orbBlur)"><animateMotion dur="1.4s" repeatCount="indefinite"><mpath href="#p-brain-a"/></animateMotion></circle>
+                      <circle id="o-a-b"        class="packet-orb" r="4"   fill="#38BDF8" filter="url(#orbBlur)"><animateMotion dur="1.5s" repeatCount="indefinite"><mpath href="#p-a-b"/></animateMotion></circle>
+                      <circle id="o-a-c"        class="packet-orb" r="4"   fill="#22D3EE" filter="url(#orbBlur)"><animateMotion dur="1.5s" repeatCount="indefinite" begin="0.3s"><mpath href="#p-a-c"/></animateMotion></circle>
+                      <circle id="o-b-c"        class="packet-orb" r="3.8" fill="#34D399" filter="url(#orbBlur)"><animateMotion dur="1.6s" repeatCount="indefinite" keyPoints="0;1;0" keyTimes="0;0.5;1" calcMode="linear"><mpath href="#p-b-c"/></animateMotion></circle>
+                    </svg>
+
+                    <!-- 连线胶囊标签 -->
+                    <div class="edge-badge" id="eb-boss-brain" style="left:189px;top:186px;">发令</div>
+                    <div class="edge-badge" id="eb-brain-a"    style="left:414px;top:186px;">派发</div>
+                    <div class="edge-badge" id="eb-a-b"        style="left:624px;top:128px;">v2 交接</div>
+                    <div class="edge-badge" id="eb-a-c"        style="left:624px;top:300px;">v2 交接</div>
+                    <div class="edge-badge" id="eb-b-c"        style="left:730px;top:213px;">⇄ 对齐卖点</div>
+
+                    <!-- 5 个渐进出现的节点 -->
+                    <div class="node-card boss-node"  id="nd-boss"></div>
+                    <div class="node-card brain-node is-brain" id="nd-brain"></div>
+                    <div class="node-card a-node"     id="nd-a"></div>
+                    <div class="node-card b-node"     id="nd-b"></div>
+                    <div class="node-card c-node"     id="nd-c"></div>
+
+                    <!-- 关口 1：老板确认建群并拉 3 个部门 Agent 入局 -->
+                    <div class="gate-pill" id="bossConfirmGate" style="left:184px;top:314px;width:276px;">
+                      <div style="min-width:0;">
+                        <div style="font-size:11.5px;font-weight:650;color:var(--lg-brain);">待老板确认 · 建群拉 3 部门</div>
+                        <div style="font-size:10.5px;color:var(--lg-text-3);">设计 A · 线上运营 B · 短视频 C</div>
+                      </div>
+                      <button class="btn btn-brain btn-sm btn-pill" id="approvePullBtn" style="height:26px;padding:0 10px;font-size:11.5px;">批准拉入 →</button>
+                    </div>
+
+                    <!-- 关口 2：设计部林知夏实名审核放行 -->
+                    <div class="gate-pill warn-gate" id="designReviewGate" style="left:416px;top:314px;width:222px;">
+                      <div style="min-width:0;">
+                        <div style="font-size:11.5px;font-weight:650;color:var(--lg-warn);">待林知夏实名审核</div>
+                        <div style="font-size:10.5px;color:var(--lg-text-3);">核对图稿 26W-LW08 v2</div>
+                      </div>
+                      <button class="btn btn-warn btn-sm btn-pill" id="approveDesignBtn" style="height:26px;padding:0 10px;font-size:11.5px;">确认放行 →</button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 右侧：实时渐进事件播报台 -->
+              <aside class="feed-col">
+                <div class="sub-glass">
+                  <div class="sub-head">
+                    <span>实时协作播报</span>
+                    <span class="mono muted tabular" id="feedCount">0 条动态</span>
+                  </div>
+                  <div class="feed-list" id="feedList">
+                    <div style="padding:36px 8px;text-align:center;color:var(--lg-text-3);font-size:12.5px;line-height:1.6;">
+                      请先在左侧点击<br><strong style="color:var(--lg-text)">「发送给总大脑 →」</strong><br>观看从发令、选人、拉群到接力的全过程。
+                    </div>
+                  </div>
+                  <div class="sub-foot">
+                    <span class="muted" style="font-size:11.5px;align-self:center;" id="feedHint">等待启动…</span>
+                    <button class="btn btn-glass btn-sm" id="jumpChatFromFeed">看聊天记录</button>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          </section>
+
+          <!-- ===== 协作聊天室（自动记录全部渐进对话） ===== -->
+          <section class="view-pane" id="view-chat">
+            <div class="chat-wrap">
+              <div class="chat-scroll" id="chatScroll">
+                <div class="chat-inner" id="chatList">
+                  <div class="msg-sys">尚未发起任务。请在「实时流转看板」发送任务后，这里会实时同步产生完整的人机对话记录。</div>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </main>
+
+      <div class="toast-glass" id="toastEl"><span id="toastMsg"></span></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(() => {
+  let timers = [];
+  let autoMode = false;
+  let taskText = '';
+  const feeds = [];
+  const chats = [];
+
+  const clearTimers = () => { timers.forEach(t => clearTimeout(t)); timers = []; };
+  const after = (ms, fn) => { const id = setTimeout(fn, ms); timers.push(id); };
+
+  let toastT = null;
+  function toast(msg) {
+    const el = document.getElementById('toastEl');
+    document.getElementById('toastMsg').textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastT);
+    toastT = setTimeout(() => el.classList.remove('show'), 3600);
+  }
+
+  function setPhase(idx, label) {
+    document.getElementById('headPhaseChip').textContent = label;
+    document.querySelectorAll('#phaseDots .p-dot').forEach(d => {
+      const p = Number(d.dataset.p);
+      d.classList.toggle('active', p === idx);
+      d.classList.toggle('done', p < idx);
+    });
+  }
+
+  function addFeed(who, text, tone = '') {
+    const now = new Date();
+    const ts = `${String(now.getHours()).padStart(2,'0')}:${String(now.getMinutes()).padStart(2,'0')}:${String(now.getSeconds()).padStart(2,'0')}`;
+    feeds.push({ who, text, tone, ts });
+    document.getElementById('feedCount').textContent = `${feeds.length} 条动态`;
+    const list = document.getElementById('feedList');
+    if (feeds.length === 1) list.innerHTML = '';
+    const div = document.createElement('div');
+    div.className = `feed-item ${tone}`;
+    div.innerHTML = `<div style="display:flex;justify-content:space-between;margin-bottom:3px;"><strong style="font-size:12px;">${who}</strong><span class="mono muted tabular" style="font-size:10.5px;">${ts}</span></div><div class="sec">${text}</div>`;
+    list.appendChild(div);
+    list.scrollTop = list.scrollHeight;
+  }
+
+  function addChat(kind, sender, role, body) {
+    chats.push({ kind, sender, role, body });
+    document.getElementById('chatCount').textContent = chats.length;
+    const list = document.getElementById('chatList');
+    if (chats.length === 1) list.innerHTML = '';
+    const el = document.createElement('div');
+    if (kind === 'sys') {
+      el.className = 'msg-sys';
+      el.textContent = body;
+    } else {
+      el.className = 'msg-row';
+      const avCls = kind === 'brain' ? 'avatar avatar-brain' : kind === 'human' ? 'avatar' : 'avatar avatar-agent';
+      el.innerHTML = `<div class="${avCls}">${kind === 'brain' ? '脑' : sender[0]}</div><div style="flex:1;"><div style="margin-bottom:4px;"><strong style="font-size:13px;">${sender}</strong> <span class="muted" style="font-size:11.5px;">${role}</span></div><div class="msg-bubble">${body}</div></div>`;
+    }
+    list.appendChild(el);
+    document.getElementById('chatScroll').scrollTop = 99999;
+  }
+
+  function setNode(id, { visible, st, av, avCls, title, sub, body, badge, rightTxt }) {
+    const el = document.getElementById('nd-' + id);
+    el.className = `node-card ${id}-node ${id === 'brain' ? 'is-brain' : ''} ${visible ? 'visible' : ''} ${st ? 'st-' + st : ''}`;
+    el.innerHTML = `
+      <div class="node-energy"><i></i></div>
+      <div class="node-inner">
+        <div style="display:flex;align-items:center;gap:8px;">
+          <div class="${avCls}" style="width:28px;height:28px;font-size:11.5px;">${av}</div>
+          <div style="min-width:0;flex:1;">
+            <div class="node-title truncate">${title}</div>
+            <div class="node-sub truncate">${sub}</div>
+          </div>
+        </div>
+        <div class="node-box">${body}</div>
+        <div class="node-foot">
+          <span class="chip ${badge[1]}">${badge[0]}</span>
+          <span class="mono">${rightTxt || ''}</span>
+        </div>
+      </div>
+    `;
+  }
+
+  function setEdge(k, mode) { // hidden | active | done
+    const fd = document.getElementById('fd-' + k);
+    const fg = document.getElementById('fg-' + k);
+    const orb = document.getElementById('o-' + k);
+    const eb = document.getElementById('eb-' + k);
+    fd.classList.toggle('grown', mode !== 'hidden');
+    fd.classList.toggle('done', mode === 'done');
+    fg.classList.toggle('show', mode === 'active');
+    orb.classList.toggle('show', mode === 'active');
+    eb.classList.toggle('show', mode !== 'hidden');
+    eb.classList.toggle('hot', mode === 'active' && k !== 'boss-brain' && k !== 'brain-a');
+    eb.classList.toggle('brain-hot', mode === 'active' && (k === 'boss-brain' || k === 'brain-a'));
+  }
+
+  function resetAll() {
+    clearTimers();
+    autoMode = false;
+    feeds.length = 0; chats.length = 0;
+    document.getElementById('chatCount').textContent = '0';
+    document.getElementById('feedCount').textContent = '0 条动态';
+    document.getElementById('feedHint').textContent = '等待启动…';
+    document.getElementById('feedList').innerHTML = `<div style="padding:36px 8px;text-align:center;color:var(--lg-text-3);font-size:12.5px;line-height:1.6;">请先在左侧点击<br><strong style="color:var(--lg-text)">「发送给总大脑 →」</strong><br>观看从发令、选人、拉群到接力的全过程。</div>`;
+    document.getElementById('chatList').innerHTML = `<div class="msg-sys">尚未发起任务。发送任务后这里会同步记录全部对话。</div>`;
+    document.getElementById('launchOverlay').classList.remove('dismissed');
+    document.getElementById('flowBoard').classList.add('hidden-board');
+    document.getElementById('bossConfirmGate').classList.remove('show');
+    document.getElementById('designReviewGate').classList.remove('show');
+    ['boss', 'brain', 'a', 'b', 'c'].forEach(k => document.getElementById('nd-' + k).classList.remove('visible', 'st-working', 'st-review', 'st-done'));
+    ['boss-brain', 'brain-a', 'a-b', 'a-c', 'b-c'].forEach(k => setEdge(k, 'hidden'));
+    setPhase(0, '等待老板发布任务');
+  }
+
+  // ===== 阶段 1：老板发令 → 总大脑渐进苏醒、制定方案、挑选部门 =====
+  function startFlow(isAuto) {
+    resetAll();
+    autoMode = isAuto;
+    taskText = document.getElementById('taskInput').value.trim() || '设计并上架一款冬季轻量羽绒服，完成设计图稿、线上店铺上架准备与短视频推广。';
+    document.getElementById('launchOverlay').classList.add('dismissed');
+    document.getElementById('flowBoard').classList.remove('hidden-board');
+    setTimeout(fitBoard, 30);
+
+    // 0.2s：先出现「老板指令」源头节点
+    after(200, () => {
+      setPhase(1, '总大脑正在分析目标与选人…');
+      document.getElementById('feedHint').textContent = '总大脑决策中…';
+      setNode('boss', {
+        visible: true, st: 'done', av: '沈', avCls: 'avatar',
+        title: '老板任务指令', sub: '沈明远 · 已发出',
+        body: taskText.slice(0, 46) + (taskText.length > 46 ? '…' : ''),
+        badge: ['已发令', 'chip-ok'], rightTxt: 'SOURCE'
+      });
+      addFeed('老板 · 沈明远', `发布任务：「${taskText.slice(0, 42)}…」`);
+    });
+
+    // 1.1s：光纤生长到总大脑，总大脑浮现并开始制定方案
+    after(1100, () => {
+      setEdge('boss-brain', 'active');
+      setNode('brain', {
+        visible: true, st: 'working', av: '脑', avCls: 'avatar avatar-brain',
+        title: '总大脑 · 经营决策', sub: '正在拆解方案…',
+        body: '① 拆解为 3 步：设计出稿 → 人工审图 → 上架与短视频并行',
+        badge: ['思考决策中', 'chip-brain'], rightTxt: 'BRAIN'
+      });
+      addFeed('★ 总大脑', '收到目标，正在制定跨部门协作方案并检索组织通讯录…', 'brain');
+    });
+
+    // 2.9s：总大脑完成部门与 Agent 筛选，提交建群变更单，亮出「老板确认」关口
+    after(2900, () => {
+      setEdge('boss-brain', 'done');
+      setPhase(2, '待老板确认：建群并拉入 3 部门 Agent');
+      document.getElementById('feedHint').textContent = autoMode ? '自动慢放：即将批准…' : '等待老板点击「批准拉入」';
+      setNode('brain', {
+        visible: true, st: 'review', av: '脑', avCls: 'avatar avatar-brain',
+        title: '总大脑 · 经营决策', sub: '方案与人员已选定',
+        body: '已挑选：设计部(林知夏) · 线上经营(陈远洲) · 短视频(周漫)，提交建群申请',
+        badge: ['待老板确认', 'chip-warn'], rightTxt: 'CS-01'
+      });
+      addFeed('★ 总大脑', '已匹配 3 个部门及对应岗位 Agent，已提交建群与授权变更单 CS-01，等待老板本人确认。', 'warn');
+      document.getElementById('bossConfirmGate').classList.add('show');
+      if (autoMode) after(2100, () => onBossApprove());
+    });
+  }
+
+  // ===== 阶段 2 & 3：老板批准 → 逐个拉入 A、B、C 进对话系统 → 派发给设计 A =====
+  function onBossApprove() {
+    if (!document.getElementById('bossConfirmGate').classList.contains('show')) return;
+    document.getElementById('bossConfirmGate').classList.remove('show');
+    setPhase(3, '正在将 3 部门 Agent 逐一拉入对话空间…');
+    document.getElementById('feedHint').textContent = '建群拉人并派发首轮任务…';
+
+    setNode('brain', {
+      visible: true, st: 'working', av: '脑', avCls: 'avatar avatar-brain',
+      title: '总大脑 · 经营决策', sub: '空间已建立 · 正在拉人',
+      body: '老板已批准！正在创建「冬季轻量羽绒服」专属跨部门对话空间…',
+      badge: ['拉人入群中', 'chip-brain'], rightTxt: 'BRAIN'
+    });
+    addFeed('老板 · 沈明远', '已批准 CS-01！专属跨部门对话空间已生效，无关部门（如财务部）自动隔离。', 'ok');
+    addChat('sys', '', '', '老板沈明远批准变更单 CS-01，系统已创建跨部门空间「2026 冬季轻量羽绒服企划与上架」。');
+
+    // 缓慢依次拉入 A → B → C（每个间隔 750ms，清晰看到逐个入群！）
+    after(750, () => {
+      setNode('a', {
+        visible: true, st: 'waiting', av: '设', avCls: 'avatar avatar-agent',
+        title: '设计助手 · A', sub: '设计部 · 林知夏',
+        body: '已加入跨部门对话系统，正在同步品牌与款型背景…',
+        badge: ['已拉入群', 'chip-neutral'], rightTxt: 'AGENT-A'
+      });
+      addFeed('系统调度', '已将「设计助手 · A（林知夏）」拉入对话系统。');
+    });
+
+    after(1500, () => {
+      setNode('b', {
+        visible: true, st: 'waiting', av: '运', avCls: 'avatar avatar-agent',
+        title: '运营助手 · B', sub: '线上经营部 · 陈远洲',
+        body: '已加入对话系统，进入低功耗监听待命（等待设计定稿）',
+        badge: ['已拉入 · 待命', 'chip-neutral'], rightTxt: 'AGENT-B'
+      });
+      addFeed('系统调度', '已将「运营助手 · B（陈远洲）」拉入对话系统。');
+    });
+
+    after(2250, () => {
+      setNode('c', {
+        visible: true, st: 'waiting', av: '视', avCls: 'avatar avatar-agent',
+        title: '视频助手 · C', sub: '短视频宣传部 · 周漫',
+        body: '已加入对话系统，进入低功耗监听待命（等待设计定稿）',
+        badge: ['已拉入 · 待命', 'chip-neutral'], rightTxt: 'AGENT-C'
+      });
+      addFeed('系统调度', '已将「视频助手 · C（周漫）」拉入对话系统。');
+    });
+
+    // 3.3s：总大脑沿光纤向设计部 A 派发任务
+    after(3300, () => {
+      setEdge('brain-a', 'active');
+      setNode('brain', {
+        visible: true, st: 'done', av: '脑', avCls: 'avatar avatar-brain',
+        title: '总大脑 · 经营决策', sub: '已发布任务 · 全局监听',
+        body: '已向 @设计助手 派发首轮设计任务，持续监听各部门进度',
+        badge: ['已派发', 'chip-ok'], rightTxt: 'BRAIN'
+      });
+      setNode('a', {
+        visible: true, st: 'working', av: '设', avCls: 'avatar avatar-agent',
+        title: '设计助手 · A', sub: '设计部 · 林知夏',
+        body: '正在执行：生成 90% 白鸭绒 135g 两版轻量羽绒服图稿与成本方案…',
+        badge: ['执行出稿中', 'chip-agent'], rightTxt: 'AGENT-A'
+      });
+      addFeed('★ 总大脑 → 设计 A', '已发布首轮任务：先出两版轻量羽绒服设计初稿，交设计部员工审核。', 'brain');
+      addChat('brain', '总大脑 · 经营决策', '沈明远（老板）', '各位已入群，请 @设计助手 先出两套年轻化轻量羽绒服设计方案与成本估算，经林知夏老师审核后再交由 @运营助手 与 @视频助手 推进上架和短视频推广。');
+    });
+
+    // 5.8s：设计 A 出稿完毕，停在员工林知夏实名审核关口
+    after(5800, () => {
+      setEdge('brain-a', 'done');
+      setPhase(4, '设计 A 已出稿 · 等待林知夏实名审核');
+      document.getElementById('feedHint').textContent = autoMode ? '自动慢放：员工审核中…' : '请点击 A 下方「确认放行 →」';
+      setNode('a', {
+        visible: true, st: 'review', av: '设', avCls: 'avatar avatar-agent',
+        title: '设计助手 · A', sub: '设计部 · 林知夏',
+        body: '已提交图稿 26W-LW08 v2（浅燕麦/曜石黑，135g），等待林知夏审核确认',
+        badge: ['待员工审核', 'chip-warn'], rightTxt: 'AGENT-A'
+      });
+      addFeed('设计助手 · A', '已交出初稿 26W-LW08 v2（成本 186–214 元），等待归属员工林知夏实名审核。', 'warn');
+      addChat('agent', '设计助手 · A', '林知夏 · 设计部', '已完成两版 90% 白鸭绒 135g 初稿（编号 NAS://设计部/26W-LW08-v2.pdf），主打浅燕麦、曜石黑，估算成本 186–214 元。请林老师审阅确认。');
+      document.getElementById('designReviewGate').classList.add('show');
+      if (autoMode) after(2200, () => onDesignApprove());
+    });
+  }
+
+  // ===== 阶段 4 & 5：林知夏确认放行 → 双光纤传给 B & C → B/C 横向对齐 =====
+  function onDesignApprove() {
+    if (!document.getElementById('designReviewGate').classList.contains('show')) return;
+    document.getElementById('designReviewGate').classList.remove('show');
+    setPhase(5, '设计已定稿 · 正在向 B / C 同步接力与对接');
+    document.getElementById('feedHint').textContent = '下游并行执行与跨部门对齐中…';
+
+    setNode('a', {
+      visible: true, st: 'done', av: '设', avCls: 'avatar avatar-agent',
+      title: '设计助手 · A', sub: '设计部 · 林知夏',
+      body: '林知夏实名确认 v2 通过！已将定稿参数同步给运营 B 与视频 C',
+      badge: ['已确认交接', 'chip-ok'], rightTxt: 'AGENT-A'
+    });
+    addFeed('员工 · 林知夏（实名）', '审核通过图稿 v2（领口+1.5cm，主推浅燕麦/曜石黑），通知运营 B 与视频 C 接力！', 'ok');
+    addChat('human', '林知夏', '设计部 · 高级成衣设计师（实名）', '初稿 v2 没问题，领口微调 +1.5cm，主推浅燕麦和曜石黑。@运营助手 @视频助手 可以开始准备店铺上架与短视频推广。');
+
+    // 0.6s：双道光纤同时向 B 和 C 生长，B 和 C 依次亮起执行
+    after(600, () => {
+      setEdge('a-b', 'active');
+      setNode('b', {
+        visible: true, st: 'working', av: '运', avCls: 'avatar avatar-agent',
+        title: '运营助手 · B', sub: '线上经营部 · 陈远洲',
+        body: '已接手 v2 定稿：正在起草 499–539 元抖店/淘宝详情页卖点与上新排期…',
+        badge: ['执行上架方案', 'chip-agent'], rightTxt: 'AGENT-B'
+      });
+      addFeed('设计 A → 运营 B', '运营助手 B 已接收 v2 定稿，开始制作线上店铺上架方案。');
+    });
+
+    after(1400, () => {
+      setEdge('a-c', 'active');
+      setNode('c', {
+        visible: true, st: 'working', av: '视', avCls: 'avatar avatar-agent',
+        title: '视频助手 · C', sub: '短视频宣传部 · 周漫',
+        body: '已接手 v2 定稿：正在撰写 3 条 20s 轻量上身对比短视频推广脚本…',
+        badge: ['执行脚本方案', 'chip-agent'], rightTxt: 'AGENT-C'
+      });
+      addFeed('设计 A → 视频 C', '视频助手 C 已接收 v2 定稿，开始制作短视频推广分镜。');
+    });
+
+    // 3.1s：B 与 C 之间亮起双向横向对接光纤，完成跨部门协同闭环！
+    after(3100, () => {
+      setEdge('b-c', 'active');
+      addFeed('运营 B ⇄ 视频 C', '双方已在同一会话对齐卖点：统一主推「135g 轻盈不压肩 + 499 元首发价」口径！', 'ok');
+      addChat('agent', '运营助手 · B', '陈远洲 · 线上经营部', '已按 499–539 元价格带起草详情页首屏卖点「135g 轻盈不压肩 + 立领防风」，@视频助手 建议前 3 秒同步打这个卖点。');
+      addChat('agent', '视频助手 · C', '周漫 · 短视频宣传部', '收到！已把 135g 轻量上身对比和 499 元价格锚点写入 3 条脚本开场，马上交周漫老师审阅。');
+      document.getElementById('feedHint').textContent = '全流程演示完成 · 可点右侧看对话';
+      toast('完整协作链已跑通！点左侧「协作聊天室」可看同步生成的全套对话记录');
+    });
+  }
+
+  function fitBoard() {
+    const st = document.getElementById('flowStage');
+    const bd = document.getElementById('flowBoard');
+    if (!st || !bd) return;
+    const scale = Math.min(1, (st.clientWidth - 20) / 820, (st.clientHeight - 16) / 430);
+    bd.style.transform = `scale(${Math.max(0.55, scale).toFixed(3)})`;
+  }
+
+  function setView(v) {
+    document.querySelectorAll('.view-pane').forEach(p => p.classList.toggle('active', p.id === 'view-' + v));
+    document.querySelectorAll('.nav-btn').forEach(b => b.classList.toggle('active', b.dataset.view === v));
+    document.getElementById('headTitle').textContent = v === 'flow' ? '实时流转看板' : '协作聊天室';
+    if (v === 'flow') setTimeout(fitBoard, 20);
+  }
+
+  document.querySelectorAll('.nav-btn').forEach(b => b.onclick = () => setView(b.dataset.view));
+  document.getElementById('jumpChatFromFeed').onclick = () => setView('chat');
+  document.getElementById('sendToBrainBtn').onclick = () => startFlow(false);
+  document.getElementById('launchAutoBtn').onclick = () => startFlow(true);
+  document.getElementById('autoPlayBtn').onclick = () => { setView('flow'); startFlow(true); };
+  document.getElementById('resetBtn').onclick = () => { setView('flow'); resetAll(); };
+  document.getElementById('approvePullBtn').onclick = onBossApprove;
+  document.getElementById('approveDesignBtn').onclick = onDesignApprove;
+
+  document.getElementById('themeSeg').querySelectorAll('button').forEach(b => b.onclick = () => {
+    document.querySelectorAll('#themeSeg button').forEach(x => x.classList.toggle('active', x === b));
+    document.getElementById('lgRoot').classList.toggle('dark-mode', b.dataset.theme === 'dark');
+  });
+
+  window.addEventListener('resize', fitBoard);
+  new ResizeObserver(fitBoard).observe(document.getElementById('flowStage'));
+  setTimeout(fitBoard, 30);
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,27 @@
+{
+  "name": "bipolar-connector",
+  "version": "1.0.0",
+  "author": "Bipolar OA",
+  "private": true,
+  "description": "Bipolar OA 桌面端多 Session 精准唤醒连接器（支持 macOS M 芯片 / macOS Intel / Windows 64 位，原生托盘 24h 常驻监听与 4 客户端定向唤醒）",
+  "main": "electron/main.cjs",
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "desktop": "electron .",
+    "test": "node --test test/connector.test.mjs",
+    "verify": "node scripts/live-e2e-verify.mjs",
+    "build:mac-arm64": "electron-builder --mac dmg --arm64 --publish never",
+    "build:mac-x64": "electron-builder --mac dmg --x64 --publish never",
+    "build:win-x64": "electron-builder --win nsis zip --x64 --publish never",
+    "build:all": "npm run build:mac-arm64 && npm run build:mac-x64 && npm run build:win-x64 && node scripts/generate-manifest.mjs",
+    "manifest": "node scripts/generate-manifest.mjs"
+  },
+  "devDependencies": {
+    "electron": "^35.1.5",
+    "electron-builder": "^25.1.8"
+  }
+}

@@ -1,0 +1,51 @@
+appId: com.bipolar.connector
+productName: Bipolar Connector
+copyright: Copyright © 2026 Bipolar OA
+directories:
+  output: dist
+  buildResources: assets
+files:
+  - electron/**/*
+  - src/**/*
+  - public/**/*
+  - assets/**/*
+  - package.json
+  - "!data/**"
+  - "!test/**"
+  - "!scripts/**"
+asar: true
+afterSign: scripts/adhoc-sign.cjs
+mac:
+  category: public.app-category.productivity
+  icon: assets/icon.png
+  identity: null
+  hardenedRuntime: false
+  gatekeeperAssess: false
+  target:
+    - target: dmg
+      arch:
+        - arm64
+        - x64
+dmg:
+  title: "Bipolar Connector ${version}"
+  artifactName: "Bipolar-Connector-${version}-mac-${arch}.${ext}"
+  window:
+    width: 540
+    height: 360
+win:
+  icon: assets/icon.png
+  signAndEditExecutable: false
+  artifactName: "Bipolar-Connector-${version}-win-${arch}-portable.${ext}"
+  target:
+    - target: nsis
+      arch:
+        - x64
+    - target: zip
+      arch:
+        - x64
+nsis:
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  artifactName: "Bipolar-Connector-${version}-win-${arch}-setup.${ext}"

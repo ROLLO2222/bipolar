@@ -1,0 +1,22 @@
+services:
+  bipolar-oa:
+    build: .
+    container_name: bipolar-oa
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"
+    environment:
+      NODE_ENV: production
+      HUB_HOST: 0.0.0.0
+      PORT: 8787
+      DATA_DIR: /data
+      DOWNLOADS_DIR: /downloads
+      TRUST_PROXY: "1"
+      # 生产部署前请务必在 .env 中设置强初始密码与 https:// PUBLIC_URL
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:?请在 .env 中配置 ADMIN_PASSWORD}
+      PUBLIC_URL: ${PUBLIC_URL:?生产环境必须配置 https:// 开头的 PUBLIC_URL}
+      BRAND_NAME: ${BRAND_NAME:-Bipolar OA}
+      BRAND_SUBTITLE: ${BRAND_SUBTITLE:-智能协同办公平台}
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads:ro
