@@ -81,6 +81,8 @@ export interface NasAccessDenyDto {
   liftedAt: number | null;
 }
 
+export type NasPreviewKind = 'none' | 'text' | 'image' | 'pdf' | 'video' | 'audio' | 'docx' | 'xlsx';
+
 export interface NasFileEntryDto {
   name: string;
   relativePath: string;
@@ -88,7 +90,7 @@ export interface NasFileEntryDto {
   sizeBytes: number;
   mtimeMs: number;
   extension: string;
-  previewKind: 'none' | 'text' | 'image';
+  previewKind: NasPreviewKind;
 }
 
 export interface NasDirListingDto {
@@ -105,6 +107,35 @@ export interface NasTextPreviewDto {
   sizeBytes: number;
   truncated: boolean;
   content: string;
+}
+
+export type NasDocxBlockDto =
+  | { type: 'heading'; level: 1 | 2 | 3; text: string }
+  | { type: 'paragraph'; text: string; bold?: boolean }
+  | { type: 'table'; rows: string[][] };
+
+export interface NasDocxPreviewDto {
+  kind: 'docx';
+  name: string;
+  relativePath: string;
+  sizeBytes: number;
+  truncated: boolean;
+  blocks: NasDocxBlockDto[];
+}
+
+export interface NasXlsxSheetDto {
+  name: string;
+  rows: string[][];
+  truncated: boolean;
+}
+
+export interface NasXlsxPreviewDto {
+  kind: 'xlsx';
+  name: string;
+  relativePath: string;
+  sizeBytes: number;
+  truncated: boolean;
+  sheets: NasXlsxSheetDto[];
 }
 
 export interface NasMountBrowseDto {

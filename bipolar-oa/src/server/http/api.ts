@@ -1416,6 +1416,8 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     }),
   );
 
+  const NAS_IO_IDLE_TIMEOUT_MS = 120_000;
+
   router.get(
     '/nas/spaces/:id/preview',
     asyncHandler(async (req, res) => {
@@ -1423,14 +1425,49 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
       const result = await service.nas.resolvePreviewForUser(req.user!, spaceId, relPath);
       if (result.mode === 'image') {
-        // P0-6：仅内联白名单光栅图，强制严格 CSP + nosniff
+        // P0-6：仅内联白名单光栅图，强制严格 CSP + nosniff；显式 dotfiles:'allow' 兼容合法点目录
         res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'");
         res.setHeader('X-Content-Type-Options', 'nosniff');
         res.setHeader('Content-Type', result.mime);
         res.setHeader('Content-Disposition', 'inline');
-        res.sendFile(result.realFile, (err) => {
+        res.sendFile(result.realFile, { dotfiles: 'allow' }, (err) => {
           if (err && !res.headersSent) {
             res.status(500).json({ error: '图片预览加载失败，请稍后重试。' });
+          }
+        });
+        return;
+      }
+      if (result.mode === 'pdf') {
+        // 仅允许同源页面内嵌预览 PDF，严格禁止跨站嵌套与外部资源加载
+        req.setTimeout(NAS_IO_IDLE_TIMEOUT_MS, () => req.destroy(new Error('PDF 预览连接空闲超时')));
+        res.setTimeout(NAS_IO_IDLE_TIMEOUT_MS);
+        res.removeHeader('Pragma');
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; object-src 'self'; frame-ancestors 'self'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-cache');
+        res.setHeader('Content-Type', result.mime);
+        res.setHeader('Content-Disposition', 'inline');
+        res.sendFile(result.realFile, { dotfiles: 'allow' }, (err) => {
+          if (err && !res.headersSent) {
+            res.status(500).json({ error: 'PDF 预览加载失败，请稍后重试。' });
+          }
+        });
+        return;
+      }
+      if (result.mode === 'video' || result.mode === 'audio') {
+        // 流式音视频预览（sendFile 原生支持 HTTP Range 206 拖拽进度播放）
+        req.setTimeout(NAS_IO_IDLE_TIMEOUT_MS, () => req.destroy(new Error('音视频预览连接空闲超时')));
+        res.setTimeout(NAS_IO_IDLE_TIMEOUT_MS);
+        res.removeHeader('Pragma');
+        res.setHeader('Content-Security-Policy', "default-src 'none'; media-src 'self'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Cache-Control', 'private, no-cache');
+        res.setHeader('Content-Type', result.mime);
+        res.setHeader('Content-Disposition', 'inline');
+        res.sendFile(result.realFile, { dotfiles: 'allow' }, (err) => {
+          if (err && !res.headersSent) {
+            res.status(500).json({ error: '音视频预览加载失败，请稍后重试。' });
           }
         });
         return;
@@ -1438,8 +1475,6 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       res.json(result);
     }),
   );
-
-  const NAS_IO_IDLE_TIMEOUT_MS = 120_000;
 
   router.get(
     '/nas/spaces/:id/download',
@@ -1452,7 +1487,7 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       res.removeHeader('Pragma');
       res.setHeader('Cache-Control', 'private, no-cache');
       res.setHeader('X-Content-Type-Options', 'nosniff');
-      res.download(realFile, filename, (err) => {
+      res.download(realFile, filename, { dotfiles: 'allow' }, (err) => {
         if (err && !res.headersSent) {
           res.status(500).json({ error: '文件下载传输中断，请稍后重试。' });
         }

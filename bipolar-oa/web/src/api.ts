@@ -36,6 +36,7 @@ import type {
   NasAccessLevel,
   NasDenySubjectType,
   NasDirListingDto,
+  NasDocxPreviewDto,
   NasEffectivePermissionDto,
   NasGrantSubjectType,
   NasMountBrowseDto,
@@ -48,6 +49,7 @@ import type {
   NasUploadChunkResponseDto,
   NasUploadCompleteResponseDto,
   NasUploadInitResponseDto,
+  NasXlsxPreviewDto,
   OverviewDto,
   ProjectAccessMode,
   ProjectDenyDto,
@@ -639,6 +641,8 @@ export const api = {
   nasPreviewText: (spaceId: number, relPath: string) =>
     request<
       | { mode: 'text'; preview: NasTextPreviewDto }
+      | { mode: 'docx'; preview: NasDocxPreviewDto }
+      | { mode: 'xlsx'; preview: NasXlsxPreviewDto }
       | { mode: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
     >('GET', `/api/nas/spaces/${spaceId}/preview?path=${encodeURIComponent(relPath)}`),
   nasInitUpload: (

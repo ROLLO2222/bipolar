@@ -22,11 +22,13 @@ import type {
   NasAccessLevel,
   NasDenySubjectType,
   NasDirListingDto,
+  NasDocxPreviewDto,
   NasEffectivePermissionDto,
   NasFileEntryDto,
   NasGrantSubjectType,
   NasMountBrowseDto,
   NasMountDto,
+  NasPreviewKind,
   NasProtocol,
   NasSpaceDto,
   NasSpaceType,
@@ -35,7 +37,9 @@ import type {
   NasUploadChunkResponseDto,
   NasUploadCompleteResponseDto,
   NasUploadInitResponseDto,
+  NasXlsxPreviewDto,
 } from '../../shared/nas.js';
+import { parseDocxPreview, parseXlsxPreview } from './office-preview.js';
 import { userRowToActor, type Actor, type AuditContext, type McpActor, type UserRow } from './context.js';
 import type { Notifier } from './notifier.js';
 import type { AuditService } from './audit.js';
@@ -166,6 +170,26 @@ const RASTER_IMAGE_MIME: Record<string, string> = {
   '.jpeg': 'image/jpeg',
   '.webp': 'image/webp',
   '.gif': 'image/gif',
+  '.bmp': 'image/bmp',
+  '.avif': 'image/avif',
+  '.ico': 'image/x-icon',
+};
+
+const VIDEO_MIME: Record<string, string> = {
+  '.mp4': 'video/mp4',
+  '.m4v': 'video/mp4',
+  '.webm': 'video/webm',
+  '.mov': 'video/quicktime',
+  '.ogv': 'video/ogg',
+};
+
+const AUDIO_MIME: Record<string, string> = {
+  '.mp3': 'audio/mpeg',
+  '.wav': 'audio/wav',
+  '.m4a': 'audio/mp4',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.flac': 'audio/flac',
 };
 
 const TEXT_EXTENSIONS = new Set([
@@ -222,16 +246,24 @@ const BINARY_EXTENSIONS = new Set([
   '.dmg',
   '.exe',
   '.mp4',
+  '.m4v',
   '.mov',
   '.avi',
   '.mkv',
+  '.webm',
+  '.ogv',
   '.mp3',
   '.wav',
+  '.m4a',
+  '.ogg',
+  '.aac',
+  '.flac',
   '.png',
   '.jpg',
   '.jpeg',
   '.webp',
   '.gif',
+  '.avif',
   '.heic',
   '.tif',
   '.tiff',
@@ -334,9 +366,14 @@ function intersectAccessLevel(a: NasAccessLevel | null, b: NasAccessLevel | null
   return 'ro';
 }
 
-function classifyPreviewKind(filename: string): 'none' | 'text' | 'image' {
+function classifyPreviewKind(filename: string): NasPreviewKind {
   const ext = path.extname(filename).toLowerCase();
   if (ext in RASTER_IMAGE_MIME) return 'image';
+  if (ext === '.pdf') return 'pdf';
+  if (ext in VIDEO_MIME) return 'video';
+  if (ext in AUDIO_MIME) return 'audio';
+  if (ext === '.docx') return 'docx';
+  if (ext === '.xlsx') return 'xlsx';
   if (TEXT_EXTENSIONS.has(ext) || filename.toLowerCase() === 'readme' || filename.toLowerCase() === 'dockerfile') {
     return 'text';
   }
@@ -2188,13 +2225,18 @@ export class NasService {
     }
   }
 
-  /** P0-6：网页端安全预览解析（仅对白名单光栅图返回 inline 二进制流，.svg/.html/.xml 一律走 JSON 文本预览） */
+  /** P0-6：网页端安全预览解析（仅对白名单光栅图/PDF/音视频返回严格 CSP 内联流；DOCX/XLSX 返回零 HTML 纯结构化 JSON；.svg/.html/.xml 一律走 JSON 文本预览防 XSS） */
   async resolvePreviewForUser(
     user: UserRow,
     spaceId: number,
     rawRelPath: string,
   ): Promise<
     | { mode: 'image'; realFile: string; mime: string; name: string }
+    | { mode: 'pdf'; realFile: string; mime: 'application/pdf'; name: string }
+    | { mode: 'video'; realFile: string; mime: string; name: string }
+    | { mode: 'audio'; realFile: string; mime: string; name: string }
+    | { mode: 'docx'; preview: NasDocxPreviewDto }
+    | { mode: 'xlsx'; preview: NasXlsxPreviewDto }
     | { mode: 'text'; preview: NasTextPreviewDto }
     | { mode: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
   > {
@@ -2207,8 +2249,28 @@ export class NasService {
     if (st.isSymbolicLink() || !st.isFile()) throw invalid('目标不是可预览的普通文件。');
 
     const ext = path.extname(absPath).toLowerCase();
+    const name = path.basename(absPath);
     if (ext in RASTER_IMAGE_MIME) {
-      return { mode: 'image', realFile: absPath, mime: RASTER_IMAGE_MIME[ext], name: path.basename(absPath) };
+      return { mode: 'image', realFile: absPath, mime: RASTER_IMAGE_MIME[ext], name };
+    }
+    if (ext === '.pdf') {
+      return { mode: 'pdf', realFile: absPath, mime: 'application/pdf', name };
+    }
+    if (ext in VIDEO_MIME) {
+      return { mode: 'video', realFile: absPath, mime: VIDEO_MIME[ext], name };
+    }
+    if (ext in AUDIO_MIME) {
+      return { mode: 'audio', realFile: absPath, mime: AUDIO_MIME[ext], name };
+    }
+    if (ext === '.docx') {
+      const parsed = await parseDocxPreview(absPath, name, relPath);
+      if (parsed.kind === 'docx') return { mode: 'docx', preview: parsed.preview };
+      return { mode: 'binary', name, relativePath: relPath, sizeBytes: parsed.sizeBytes, extension: ext };
+    }
+    if (ext === '.xlsx') {
+      const parsed = await parseXlsxPreview(absPath, name, relPath);
+      if (parsed.kind === 'xlsx') return { mode: 'xlsx', preview: parsed.preview };
+      return { mode: 'binary', name, relativePath: relPath, sizeBytes: parsed.sizeBytes, extension: ext };
     }
     const textRes = await this.readTextFile({ kind: 'user', user }, spaceId, relPath, {
       maxBytes: this.config.nasMaxAgentReadBytes,

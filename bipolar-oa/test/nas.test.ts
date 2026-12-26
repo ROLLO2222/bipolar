@@ -1015,4 +1015,246 @@ describe('NAS 文件权限网关（安全隔离、四维权限、流式上传与
     }
     expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(0);
   });
+
+  it('全格式安全在线预览：PDF SAMEORIGIN+CSP、视频 Range 206、扩展图片、DOCX/XLSX 纯 JSON 解析、Zip Bomb 防护与 SVG 防 XSS', async () => {
+    const zlib = await import('node:zlib');
+    // 构造标准最小 ZIP 工具函数（支持 STORE 与 DEFLATE），用于测试真实 .docx / .xlsx 与 Zip Bomb
+    const buildZip = (files: { name: string; data: Buffer; deflate?: boolean }[]): Buffer => {
+      const localParts: Buffer[] = [];
+      const cdParts: Buffer[] = [];
+      let offset = 0;
+      for (const f of files) {
+        const nameBuf = Buffer.from(f.name, 'utf8');
+        const method = f.deflate ? 8 : 0;
+        const body = f.deflate ? zlib.deflateRawSync(f.data) : f.data;
+        const lh = Buffer.alloc(30);
+        lh.writeUInt32LE(0x04034b50, 0);
+        lh.writeUInt16LE(20, 4);
+        lh.writeUInt16LE(method, 8);
+        lh.writeUInt32LE(body.length, 18);
+        lh.writeUInt32LE(f.data.length, 22);
+        lh.writeUInt16LE(nameBuf.length, 26);
+        localParts.push(lh, nameBuf, body);
+
+        const cd = Buffer.alloc(46);
+        cd.writeUInt32LE(0x02014b50, 0);
+        cd.writeUInt16LE(20, 4);
+        cd.writeUInt16LE(20, 6);
+        cd.writeUInt16LE(method, 10);
+        cd.writeUInt32LE(body.length, 20);
+        cd.writeUInt32LE(f.data.length, 24);
+        cd.writeUInt16LE(nameBuf.length, 28);
+        cd.writeUInt32LE(offset, 42);
+        cdParts.push(cd, nameBuf);
+        offset += lh.length + nameBuf.length + body.length;
+      }
+      const cdBuf = Buffer.concat(cdParts);
+      const eocd = Buffer.alloc(22);
+      eocd.writeUInt32LE(0x06054b50, 0);
+      eocd.writeUInt16LE(files.length, 8);
+      eocd.writeUInt16LE(files.length, 10);
+      eocd.writeUInt32LE(cdBuf.length, 12);
+      eocd.writeUInt32LE(offset, 16);
+      return Buffer.concat([...localParts, cdBuf, eocd]);
+    };
+
+    srv = await startHttpTestServer({ nasAllowedRoots: [nasRoot] });
+    const { service, adminUser } = srv.env;
+    const mount = await service.nas.createMount(adminUser, { name: '主卷', rootPath: nasRoot, protocol: 'local' });
+    const sp = await service.nas.createSpace(adminUser, {
+      mountId: mount.id,
+      slug: 'docs',
+      name: '全格式资料',
+      relativePath: 'docs',
+      spaceType: 'company',
+      defaultAccess: 'rw',
+    });
+
+    const dir = path.join(nasRoot, 'docs');
+    fs.writeFileSync(path.join(dir, 'policy.pdf'), Buffer.from('%PDF-1.4\n%test-pdf-payload\n', 'utf8'));
+    fs.writeFileSync(path.join(dir, 'clip.mp4'), Buffer.alloc(4096, 0x22));
+    fs.writeFileSync(path.join(dir, 'voice.mp3'), Buffer.alloc(1024, 0x33));
+    fs.writeFileSync(path.join(dir, 'bitmap.bmp'), Buffer.from([0x42, 0x4d, 0x00, 0x00]));
+    fs.writeFileSync(path.join(dir, 'xss.svg'), '<svg><script>alert(1)</script></svg>', 'utf8');
+
+    // 真实结构 .docx（含标题、粗体段落、XSS 文本转义与表格）
+    const docxXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main">
+        <w:body>
+          <w:p><w:pPr><w:pStyle w:val="Heading1"/></w:pPr><w:r><w:t>门店资金管理制度</w:t></w:r></w:p>
+          <w:p><w:r><w:rPr><w:b/></w:rPr><w:t>第一条：严禁 &lt;script&gt; 注入</w:t></w:r></w:p>
+          <w:tbl>
+            <w:tr><w:tc><w:p><w:r><w:t>项目</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>金额</w:t></w:r></w:p></w:tc></w:tr>
+            <w:tr><w:tc><w:p><w:r><w:t>备用金</w:t></w:r></w:p></w:tc><w:tc><w:p><w:r><w:t>5000元</w:t></w:r></w:p></w:tc></w:tr>
+          </w:tbl>
+        </w:body>
+      </w:document>`;
+    fs.writeFileSync(path.join(dir, 'receipt.docx'), buildZip([{ name: 'word/document.xml', data: Buffer.from(docxXml, 'utf8'), deflate: true }]));
+
+    // 真实结构 .xlsx（含共享字符串、内联字符串、列跳跃与数值）
+    const workbookXml = `<workbook xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheets><sheet name="财务明细" r:id="rId1"/></sheets></workbook>`;
+    const relsXml = `<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>`;
+    const sharedXml = `<sst><si><t>品类</t></si><si><t>羽绒服</t></si></sst>`;
+    const sheetXml = `<worksheet><sheetData><row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>数量</t></is></c></row><row r="2"><c r="A2" t="s"><v>1</v></c><c r="C2"><v>120</v></c></row></sheetData></worksheet>`;
+    fs.writeFileSync(
+      path.join(dir, 'sheet.xlsx'),
+      buildZip([
+        { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8'), deflate: true },
+        { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(relsXml, 'utf8'), deflate: true },
+        { name: 'xl/sharedStrings.xml', data: Buffer.from(sharedXml, 'utf8'), deflate: true },
+        { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8'), deflate: true },
+      ]),
+    );
+
+    // 构造 Zip Bomb 伪装 .docx（9MB 全零高压缩，超出 8MB XML 解压硬限 -> 安全降级 binary 绝不崩溃）
+    fs.writeFileSync(path.join(dir, 'bomb.docx'), buildZip([{ name: 'word/document.xml', data: Buffer.alloc(9 * 1024 * 1024, 0x20), deflate: true }]));
+
+    const bossClient = new CookieClient(srv.baseUrl);
+    await bossClient.login('admin', 'AdminPass#2026');
+
+    // 1. listFiles 准确分类各格式 previewKind
+    const listRes = await bossClient.req<{ entries: { name: string; previewKind: string }[] }>('GET', `/api/nas/spaces/${sp.id}/files`);
+    const kindByName = Object.fromEntries(listRes.data.entries.map((e) => [e.name, e.previewKind]));
+    expect(kindByName['policy.pdf']).toBe('pdf');
+    expect(kindByName['clip.mp4']).toBe('video');
+    expect(kindByName['voice.mp3']).toBe('audio');
+    expect(kindByName['bitmap.bmp']).toBe('image');
+    expect(kindByName['receipt.docx']).toBe('docx');
+    expect(kindByName['sheet.xlsx']).toBe('xlsx');
+    expect(kindByName['xss.svg']).toBe('text');
+
+    // 2. PDF 响应头校验（SAMEORIGIN + 严格 CSP + nosniff + inline）
+    const pdfRes = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/preview?path=policy.pdf`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(pdfRes.status).toBe(200);
+    expect(pdfRes.headers.get('content-type')).toBe('application/pdf');
+    expect(pdfRes.headers.get('x-frame-options')).toBe('SAMEORIGIN');
+    expect(pdfRes.headers.get('content-security-policy')).toContain("frame-ancestors 'self'");
+    expect(pdfRes.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // 3. 视频支持 HTTP Range 206 拖拽播放 + media-src CSP
+    const vidRes = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/preview?path=clip.mp4`, {
+      headers: { Cookie: bossClient.cookie, Range: 'bytes=0-1023' },
+    });
+    expect(vidRes.status).toBe(206);
+    expect(vidRes.headers.get('content-type')).toBe('video/mp4');
+    expect(vidRes.headers.get('content-security-policy')).toContain("media-src 'self'");
+    expect((await vidRes.arrayBuffer()).byteLength).toBe(1024);
+
+    // 4. 扩展图片 BMP 正常返回严格 img-src CSP
+    const bmpRes = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/preview?path=bitmap.bmp`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(bmpRes.status).toBe(200);
+    expect(bmpRes.headers.get('content-type')).toBe('image/bmp');
+    expect(bmpRes.headers.get('content-security-policy')).toContain("img-src 'self'");
+
+    // 5. DOCX 纯结构化 JSON 解析（标题、粗体段落、表格无重复提取）
+    const docxRes = await bossClient.req<{ mode: string; preview: { blocks: { type: string; text?: string; rows?: string[][] }[] } }>(
+      'GET',
+      `/api/nas/spaces/${sp.id}/preview?path=receipt.docx`,
+    );
+    expect(docxRes.status).toBe(200);
+    expect(docxRes.data.mode).toBe('docx');
+    expect(docxRes.data.preview.blocks.length).toBe(3);
+    expect(docxRes.data.preview.blocks[0]).toEqual({ type: 'heading', level: 1, text: '门店资金管理制度' });
+    expect(docxRes.data.preview.blocks[1]).toEqual({ type: 'paragraph', text: '第一条：严禁 <script> 注入', bold: true });
+    expect(docxRes.data.preview.blocks[2]).toEqual({
+      type: 'table',
+      rows: [
+        ['项目', '金额'],
+        ['备用金', '5000元'],
+      ],
+    });
+
+    // 6. XLSX 纯结构化 JSON 解析（工作表名、共享字符串与列对齐）
+    const xlsxRes = await bossClient.req<{ mode: string; preview: { sheets: { name: string; rows: string[][] }[] } }>(
+      'GET',
+      `/api/nas/spaces/${sp.id}/preview?path=sheet.xlsx`,
+    );
+    expect(xlsxRes.status).toBe(200);
+    expect(xlsxRes.data.mode).toBe('xlsx');
+    expect(xlsxRes.data.preview.sheets[0].name).toBe('财务明细');
+    expect(xlsxRes.data.preview.sheets[0].rows).toEqual([
+      ['品类', '', '数量'],
+      ['羽绒服', '', '120'],
+    ]);
+
+    // 7. Zip Bomb 防护：超 8MB 解压硬限安全降级 binary 不崩溃；SVG 仍强制走纯文本 JSON
+    const bombRes = await bossClient.req<{ mode: string }>('GET', `/api/nas/spaces/${sp.id}/preview?path=bomb.docx`);
+    expect(bombRes.status).toBe(200);
+    expect(bombRes.data.mode).toBe('binary');
+
+    const svgRes = await bossClient.req<{ mode: string }>('GET', `/api/nas/spaces/${sp.id}/preview?path=xss.svg`);
+    expect(svgRes.status).toBe(200);
+    expect(svgRes.data.mode).toBe('text');
+
+    // 8. R1/R2 回归（P0-1 严格 O(N) 线性防御）：1MB 级百万个未闭合 `<` 末尾带 `>` 必须在 500ms 内完成
+    const redosXml = `<w:document><w:body>${'<'.repeat(1_000_000)}><w:p>${'<w:pStyle '.repeat(20_000)}${'<w:t>'.repeat(20_000)}></w:p></w:body></w:document>`;
+    fs.writeFileSync(path.join(dir, 'redos.docx'), buildZip([{ name: 'word/document.xml', data: Buffer.from(redosXml, 'utf8'), deflate: true }]));
+    const t0 = Date.now();
+    const redosRes = await bossClient.req<{ mode: string }>('GET', `/api/nas/spaces/${sp.id}/preview?path=redos.docx`);
+    expect(redosRes.status).toBe(200);
+    expect(Date.now() - t0).toBeLessThan(500);
+
+    // XLSX sharedStrings 同样覆盖 1MB 级未闭合 `<t ` 末尾带 `>` 线性防御
+    const redosShared = `<sst><si>${'<t '.repeat(350_000)}></si></sst>`;
+    fs.writeFileSync(
+      path.join(dir, 'redos.xlsx'),
+      buildZip([
+        { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8'), deflate: true },
+        { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(relsXml, 'utf8'), deflate: true },
+        { name: 'xl/sharedStrings.xml', data: Buffer.from(redosShared, 'utf8'), deflate: true },
+        { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(sheetXml, 'utf8'), deflate: true },
+      ]),
+    );
+    const t1 = Date.now();
+    const redosXlsxRes = await bossClient.req<{ mode: string }>('GET', `/api/nas/spaces/${sp.id}/preview?path=redos.xlsx`);
+    expect(redosXlsxRes.status).toBe(200);
+    expect(Date.now() - t1).toBeLessThan(500);
+
+    // 9. R1 回归（P0-2 XLSX 共享字符串引用放大炸弹）：100KB 字符串被 4000 个单元格引用 -> 输出被硬截断在 300KB 内不 OOM
+    const hugeStr = 'A'.repeat(100_000);
+    const bombShared = `<sst><si><t>${hugeStr}</t></si></sst>`;
+    const bombRows = Array.from({ length: 200 }, (_, r) => {
+      const cells = Array.from({ length: 20 }, (_, c) => `<c r="${String.fromCharCode(65 + c)}${r + 1}" t="s"><v>0</v></c>`).join('');
+      return `<row r="${r + 1}">${cells}</row>`;
+    }).join('');
+    const bombSheet = `<worksheet><sheetData>${bombRows}</sheetData></worksheet>`;
+    fs.writeFileSync(
+      path.join(dir, 'amp.xlsx'),
+      buildZip([
+        { name: 'xl/workbook.xml', data: Buffer.from(workbookXml, 'utf8'), deflate: true },
+        { name: 'xl/_rels/workbook.xml.rels', data: Buffer.from(relsXml, 'utf8'), deflate: true },
+        { name: 'xl/sharedStrings.xml', data: Buffer.from(bombShared, 'utf8'), deflate: true },
+        { name: 'xl/worksheets/sheet1.xml', data: Buffer.from(bombSheet, 'utf8'), deflate: true },
+      ]),
+    );
+    const ampHttp = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/preview?path=amp.xlsx`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(ampHttp.status).toBe(200);
+    const ampText = await ampHttp.text();
+    expect(ampText.length).toBeLessThan(300_000);
+    const ampJson = JSON.parse(ampText) as { mode: string; preview: { truncated: boolean } };
+    expect(ampJson.mode).toBe('xlsx');
+    expect(ampJson.preview.truncated).toBe(true);
+
+    // 10. R1 回归（P1-1 点目录 + % + # 文件名预览与下载均返回 200）
+    const dotSub = path.join(dir, '.assets', '2023#新品');
+    fs.mkdirSync(dotSub, { recursive: true });
+    fs.writeFileSync(path.join(dotSub, '含绒量90%检测#1.pdf'), Buffer.from('%PDF-1.4 DOT_OK', 'utf8'));
+    const specialRel = '.assets/2023#新品/含绒量90%检测#1.pdf';
+    const specialPrev = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/preview?path=${encodeURIComponent(specialRel)}`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(specialPrev.status).toBe(200);
+    expect(await specialPrev.text()).toBe('%PDF-1.4 DOT_OK');
+    const specialDl = await fetch(`${srv.baseUrl}/api/nas/spaces/${sp.id}/download?path=${encodeURIComponent(specialRel)}`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(specialDl.status).toBe(200);
+    expect(await specialDl.text()).toBe('%PDF-1.4 DOT_OK');
+  });
 });

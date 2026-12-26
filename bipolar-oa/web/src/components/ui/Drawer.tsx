@@ -1,12 +1,20 @@
 import React, { useEffect, useId, useRef } from 'react';
 import { X } from 'lucide-react';
 
+const DRAWER_SIZE_CLASS: Record<'default' | 'wide' | 'xl', string> = {
+  default: 'max-w-[400px]',
+  wide: 'max-w-[min(780px,92vw)]',
+  xl: 'max-w-[min(1140px,95vw)]',
+};
+
 /** 右侧悬浮玻璃检查器抽屉（用于详情预览、表单、手机端菜单与窄屏流转节点追踪） */
 export function Drawer({
   open,
   onClose,
   title,
   subtitle,
+  size = 'default',
+  headerActions,
   footer,
   children,
 }: {
@@ -14,6 +22,8 @@ export function Drawer({
   onClose: () => void;
   title: string;
   subtitle?: string;
+  size?: 'default' | 'wide' | 'xl';
+  headerActions?: React.ReactNode;
   footer?: React.ReactNode;
   children: React.ReactNode;
 }) {
@@ -78,7 +88,7 @@ export function Drawer({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className="w-full max-w-[400px] h-full flex flex-col m-0 sm:m-3 sm:h-[calc(100%-24px)] sm:rounded-[20px] overflow-hidden"
+        className={`w-full ${DRAWER_SIZE_CLASS[size]} h-full flex flex-col m-0 sm:m-3 sm:h-[calc(100%-24px)] sm:rounded-[20px] overflow-hidden transition-[max-width] duration-200 ease-out`}
         style={{
           background: 'var(--oa-glass-modal)',
           backdropFilter: 'blur(18px) saturate(165%)',
@@ -101,9 +111,12 @@ export function Drawer({
               </p>
             ) : null}
           </div>
-          <button type="button" className="oa-icon-btn shrink-0" onClick={onClose} aria-label="关闭抽屉">
-            <X size={15} strokeWidth={1.9} />
-          </button>
+          <div className="flex items-center gap-1.5 shrink-0">
+            {headerActions}
+            <button type="button" className="oa-icon-btn shrink-0" onClick={onClose} aria-label="关闭抽屉">
+              <X size={15} strokeWidth={1.9} />
+            </button>
+          </div>
         </div>
         <div className="flex-1 overflow-y-auto px-5 py-4">{children}</div>
         {footer ? (
