@@ -2,16 +2,18 @@
  * P02 个人设置与有效权限来源档案页。
  */
 import React, { useEffect, useState } from 'react';
-import type { EffectiveProjectPermissionDto, UserDto } from '../../../src/shared/api.js';
+import { HardDrive, Lock } from 'lucide-react';
+import type { EffectiveProjectPermissionDto, NasEffectivePermissionDto, UserDto } from '../../../src/shared/api.js';
 import { SCOPE_DIMENSION_LABELS } from '../../../src/shared/org.js';
 import { api, ApiError } from '../api.js';
-import { projectTypeLabel, roleLabel } from '../util.js';
+import { formatTime, projectTypeLabel, roleLabel } from '../util.js';
 import { Button, Chip, EmptyState, ErrorBanner, Field, useToast } from '../components/ui/index.js';
 
 export function ProfilePage({ onRefreshSession }: { onRefreshSession: () => Promise<void> }) {
   const { showToast } = useToast();
   const [user, setUser] = useState<UserDto | null>(null);
   const [permissions, setPermissions] = useState<EffectiveProjectPermissionDto[]>([]);
+  const [nasPermissions, setNasPermissions] = useState<NasEffectivePermissionDto[]>([]);
   const [oldPassword, setOldPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -23,6 +25,7 @@ export function ProfilePage({ onRefreshSession }: { onRefreshSession: () => Prom
       const res = await api.myPermissions();
       setUser(res.user);
       setPermissions(res.permissions);
+      setNasPermissions(res.nasPermissions ?? []);
     } catch (e) {
       setError(e instanceof ApiError ? e.message : '加载个人权限信息失败。');
     }
@@ -147,6 +150,51 @@ export function ProfilePage({ onRefreshSession }: { onRefreshSession: () => Prom
             <EmptyState title="暂无已授权协作空间" description="系统管理员须由老板显式授权后方可查看业务对话。" />
           )}
         </section>
+
+        {nasPermissions.length > 0 ? (
+          <section className="oa-sub-panel p-4 space-y-3">
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="m-0 text-[15px] font-bold flex items-center gap-2">
+                <HardDrive size={15.5} strokeWidth={1.85} style={{ color: 'var(--oa-brand)' }} />
+                <span>生效 NAS 资料空间权限 ({nasPermissions.length})</span>
+              </h2>
+            </div>
+            <div className="space-y-2">
+              {nasPermissions.map((np) => (
+                <div key={np.spaceId} className="oa-list-row flex flex-wrap items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="font-semibold flex items-center gap-1.5 flex-wrap">
+                      {np.isSensitive ? (
+                        <Lock
+                          size={13}
+                          strokeWidth={2}
+                          className="shrink-0"
+                          style={{ color: 'var(--oa-danger)' }}
+                          aria-label="敏感空间"
+                        />
+                      ) : null}
+                      <span>{np.name}</span>
+                      <span className="oa-mono text-[11.5px]" style={{ color: 'var(--oa-text-3)' }}>
+                        {np.slug}
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 mt-1.5">
+                      <Chip tone="neutral">来源：{np.source}</Chip>
+                      {np.expiresAt ? (
+                        <Chip tone="warn" className="tabular-nums">
+                          有效期至 {formatTime(np.expiresAt)}
+                        </Chip>
+                      ) : null}
+                    </div>
+                  </div>
+                  <Chip tone={np.accessLevel === 'rw' ? 'brand' : 'neutral'}>
+                    {np.accessLevel === 'rw' ? '读写 rw' : '只读 ro'}
+                  </Chip>
+                </div>
+              ))}
+            </div>
+          </section>
+        ) : null}
       </div>
 
       <div className="lg:col-span-5">

@@ -42,7 +42,9 @@ export type ChangeSetOp =
   | 'update_guard_limits'
   | 'revoke_token'
   | 'disable_agent'
-  | 'enable_agent';
+  | 'enable_agent'
+  | 'grant_nas_access'
+  | 'revoke_nas_access';
 
 export interface ChangeSetRef {
   $ref: {

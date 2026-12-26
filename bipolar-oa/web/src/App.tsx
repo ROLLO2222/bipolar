@@ -20,6 +20,8 @@ import { DepartmentsPage } from './pages/DepartmentsPage.js';
 import { UsersPage } from './pages/UsersPage.js';
 import { PermissionsPage } from './pages/PermissionsPage.js';
 import { ProjectsPage } from './pages/ProjectsPage.js';
+import { NasFilesPage } from './pages/NasFilesPage.js';
+import { NasAdminPage } from './pages/NasAdminPage.js';
 import { CodeDeckAdminPage, type CodeDeckOAuthCallbackResult } from './pages/CodeDeckAdminPage.js';
 import { AgentsOverviewPage } from './pages/AgentsOverviewPage.js';
 import { GuardPage } from './pages/GuardPage.js';
@@ -29,6 +31,7 @@ import { SettingsPage } from './pages/SettingsPage.js';
 const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
   workbench: { title: '工作台', subtitle: '待确认变更单与跨部门协作一览' },
   'ai-workspace': { title: 'AI 工作台', subtitle: '已分配个人目录与部门共享资料的隔离云端开发环境' },
+  'nas-files': { title: 'NAS 资料库', subtitle: '受控浏览、预览、下载与上传公司群晖 NAS 共享资料' },
   rooms: { title: '协作聊天室', subtitle: '跨部门人机协作、实名插话与防死循环控制' },
   flow: { title: '实时流转看板', subtitle: '基于真实会话成员、在线态与点名接力的拓扑追踪' },
   confirmations: { title: '确认中心', subtitle: 'AI 代办变更单核对、原子审批与一次性凭证闭环' },
@@ -39,6 +42,7 @@ const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
   users: { title: '账号管理', subtitle: '员工花名册、初始密码、分级重置与账号启停' },
   permissions: { title: '岗位与权限', subtitle: '兼岗任职、部门负责人、业务范围与生效权限核查' },
   projects: { title: '项目管理', subtitle: '协作空间成员授权、敏感项目双授权与重新准入' },
+  'nas-admin': { title: 'NAS 权限管理', subtitle: '群晖 NAS 挂载卷、动态目录空间绑定、跨部门授权与拒绝名单治理' },
   'codedeck-admin': { title: '云端工作区', subtitle: 'CodeDeck 平台/VPS 连接、员工目录隔离分配与部门共享资料治理' },
   agents: { title: 'Agent 总览', subtitle: '全局/本部门 Agent 监控、总大脑切换与分级撤权' },
   guard: { title: '安全限制', subtitle: 'G1–G10 防 AI 死循环参数、全局急停与拦截流水' },
@@ -93,6 +97,8 @@ function AppInner() {
   // AI 工作台保活与安全销毁状态：首次切入后挂载，登出/权限变更/切换账号时递增 epoch 立即销毁 iframe
   const [aiWorkspaceMounted, setAiWorkspaceMounted] = useState<boolean>(initHash.route === 'ai-workspace');
   const [aiWorkspaceEpoch, setAiWorkspaceEpoch] = useState<number>(0);
+  // 权限变更世代号：每次 SSE 收到 authz_changed 时递增，通知 NAS 资料库/管理台立即回收预览抽屉
+  const [authzEpoch, setAuthzEpoch] = useState<number>(0);
   // 首次加载文档时冻结生效的 CSP frame-src Origin 集合，若后续新增了新 VPS 实例则自动刷新文档以载入新 CSP（P1-2）
   const initialDocFrameOriginsRef = useRef<Set<string> | null>(null);
   const routeRef = useRef<NavRoute>(route);
@@ -199,14 +205,15 @@ function AppInner() {
     const unsub = subscribeStream(
       (ev) => {
         if (ev.type === 'authz_changed') {
-          // B5：权限变化立即清空视图缓存、销毁 AI 工作台 iframe 并重拉会话与概览
+          // B5：权限变化立即清空视图缓存、销毁 AI 工作台 iframe、递增 authzEpoch 并重拉会话与概览
           setOverview(null);
           setAiWorkspaceEpoch((e) => e + 1);
+          setAuthzEpoch((e) => e + 1);
           if (routeRef.current !== 'ai-workspace') {
             setAiWorkspaceMounted(false);
           }
           void loadSession();
-        } else {
+        } else if (ev.type !== 'nas') {
           void refreshOverview();
         }
         setRefreshTick((t) => t + 1);
@@ -295,6 +302,10 @@ function AppInner() {
         </div>
       ) : null}
 
+      {route === 'nas-files' ? (
+        <NasFilesPage user={user} refreshTick={refreshTick} authzEpoch={authzEpoch} onNavigate={navigate} />
+      ) : null}
+
       {route === 'workbench' ? (
         <WorkbenchPage
           overview={overview}
@@ -375,6 +386,9 @@ function AppInner() {
       {route === 'permissions' ? <PermissionsPage refreshTick={refreshTick} /> : null}
       {route === 'projects' ? (
         <ProjectsPage user={user} refreshTick={refreshTick} onRefreshOverview={refreshOverview} />
+      ) : null}
+      {route === 'nas-admin' ? (
+        <NasAdminPage user={user} refreshTick={refreshTick} authzEpoch={authzEpoch} onNavigate={navigate} />
       ) : null}
       {route === 'codedeck-admin' ? (
         <CodeDeckAdminPage

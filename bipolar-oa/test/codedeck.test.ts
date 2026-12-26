@@ -302,6 +302,10 @@ describe('CodeDeck 云端工作台治理与安全测试', () => {
       brandSubtitle: '智能协同办公平台',
       codedeckAllowPrivateHosts: true,
       codedeckAllowedHosts: [],
+      nasAllowedRoots: [],
+      nasMaxUploadBytes: 100 * 1024 * 1024,
+      nasMaxAgentReadBytes: 256 * 1024,
+      nasMaxAgentWriteBytes: 1024 * 1024,
       ...overrides,
     };
     const service = new BipolarService(db, clock, config, '1.0.0-test', {

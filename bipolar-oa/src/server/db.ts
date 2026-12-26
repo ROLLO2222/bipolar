@@ -21,7 +21,7 @@ import { LEGACY_THREAD_AI_STREAK } from './core/limits.js';
 import { hashPasswordSync } from './crypto.js';
 
 export type DB = Database.Database;
-export const CURRENT_SCHEMA_VERSION = 3;
+export const CURRENT_SCHEMA_VERSION = 4;
 
 const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -469,6 +469,78 @@ CREATE TABLE IF NOT EXISTS codedeck_pending_revocations (
 CREATE INDEX IF NOT EXISTS idx_cd_pending_rev_retry ON codedeck_pending_revocations(next_retry_at);
 `;
 
+const NAS_SCHEMA = `
+CREATE TABLE IF NOT EXISTS nas_mounts (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL UNIQUE,
+  root_path TEXT NOT NULL UNIQUE,
+  protocol TEXT NOT NULL DEFAULT 'local' CHECK(protocol IN ('local', 'smb', 'nfs')),
+  nas_host TEXT NOT NULL DEFAULT '',
+  share_name TEXT NOT NULL DEFAULT '',
+  sentinel_id TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'disabled')),
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS nas_spaces (
+  id INTEGER PRIMARY KEY,
+  mount_id INTEGER NOT NULL REFERENCES nas_mounts(id),
+  slug TEXT NOT NULL UNIQUE,
+  name TEXT NOT NULL,
+  relative_path TEXT NOT NULL,
+  space_type TEXT NOT NULL CHECK(space_type IN ('department', 'company', 'shared')),
+  department_id INTEGER REFERENCES departments(id),
+  default_access TEXT NOT NULL DEFAULT 'rw' CHECK(default_access IN ('ro', 'rw')),
+  is_sensitive INTEGER NOT NULL DEFAULT 0,
+  auto_approve_ro_by_brain INTEGER NOT NULL DEFAULT 0,
+  description TEXT NOT NULL DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'archived')),
+  version INTEGER NOT NULL DEFAULT 1,
+  created_by_user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(mount_id, relative_path),
+  CHECK(
+    (space_type = 'department' AND department_id IS NOT NULL)
+    OR (space_type IN ('company', 'shared') AND department_id IS NULL)
+  )
+);
+CREATE INDEX IF NOT EXISTS idx_nas_spaces_mount ON nas_spaces(mount_id, status);
+CREATE INDEX IF NOT EXISTS idx_nas_spaces_dept ON nas_spaces(department_id, status);
+
+CREATE TABLE IF NOT EXISTS nas_access_grants (
+  id INTEGER PRIMARY KEY,
+  space_id INTEGER NOT NULL REFERENCES nas_spaces(id),
+  subject_type TEXT NOT NULL CHECK(subject_type IN ('user', 'department', 'agent', 'company')),
+  subject_id INTEGER NOT NULL,
+  access_level TEXT NOT NULL DEFAULT 'ro' CHECK(access_level IN ('ro', 'rw')),
+  expires_at INTEGER,
+  reason TEXT NOT NULL DEFAULT '',
+  created_by_user_id INTEGER REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nas_grants_active
+  ON nas_access_grants(space_id, subject_type, subject_id) WHERE revoked_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_nas_grants_subject ON nas_access_grants(subject_type, subject_id, revoked_at);
+
+CREATE TABLE IF NOT EXISTS nas_access_denies (
+  id INTEGER PRIMARY KEY,
+  space_id INTEGER NOT NULL REFERENCES nas_spaces(id),
+  subject_type TEXT NOT NULL CHECK(subject_type IN ('user', 'agent')),
+  subject_id INTEGER NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  created_by_user_id INTEGER REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  lifted_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_nas_denies_active
+  ON nas_access_denies(space_id, subject_type, subject_id) WHERE lifted_at IS NULL;
+`;
+
 export interface OpenDbOptions {
   /** 用于首次初始化内置 admin 的初始密码（不传则仅执行结构迁移，不创建内置 admin） */
   initAdminPassword?: string;
@@ -529,6 +601,10 @@ export function migrateDatabase(db: DB, opts: OpenDbOptions = {}): void {
     db.exec(OA_SCHEMA);
     // 2.5 创建 6 张 CodeDeck 云端工作台对接表（v3）
     db.exec(CODEDECK_SCHEMA);
+    // 2.6 创建 4 张 NAS 文件权限网关表（v4）与 audit_log.nas_space_id 行级过滤列
+    db.exec(NAS_SCHEMA);
+    ensureColumn(db, 'audit_log', 'nas_space_id', 'INTEGER REFERENCES nas_spaces(id)');
+    db.exec('CREATE INDEX IF NOT EXISTS idx_audit_nas_space ON audit_log(nas_space_id, id DESC)');
 
     // 3. 给现有 12 张基础表补齐可空/带安全默认值的新列
     const addedMachineLegacy = ensureColumn(db, 'machines', 'is_legacy', 'INTEGER NOT NULL DEFAULT 0');

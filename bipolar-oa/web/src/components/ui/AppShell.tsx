@@ -5,6 +5,8 @@ import {
   Cloud,
   Cpu,
   Download,
+  FolderLock,
+  HardDrive,
   History,
   KeyRound,
   Layers,
@@ -34,6 +36,7 @@ import { Drawer } from './Drawer.js';
 export type NavRoute =
   | 'workbench'
   | 'ai-workspace'
+  | 'nas-files'
   | 'rooms'
   | 'flow'
   | 'confirmations'
@@ -44,6 +47,7 @@ export type NavRoute =
   | 'users'
   | 'permissions'
   | 'projects'
+  | 'nas-admin'
   | 'codedeck-admin'
   | 'agents'
   | 'guard'
@@ -111,6 +115,7 @@ export function AppShell({
   const navItems: NavEntry[] = [
     { id: 'workbench', label: '工作台', Icon: LayoutGrid, group: 'office', visible: true },
     { id: 'ai-workspace', label: 'AI 工作台', Icon: TerminalSquare, group: 'office', visible: true },
+    { id: 'nas-files', label: 'NAS 资料库', Icon: HardDrive, group: 'office', visible: true },
     {
       id: 'rooms',
       label: '协作聊天室',
@@ -137,6 +142,7 @@ export function AppShell({
     { id: 'users', label: '账号管理', Icon: Users, group: 'org', visible: isBossOrAdmin },
     { id: 'permissions', label: '岗位与权限', Icon: KeyRound, group: 'org', visible: isBossOrAdmin },
     { id: 'projects', label: '项目管理', Icon: Layers, group: 'org', visible: true },
+    { id: 'nas-admin', label: 'NAS 权限管理', Icon: FolderLock, group: 'org', visible: isBossOrAdmin || head },
     { id: 'codedeck-admin', label: '云端工作区', Icon: Cloud, group: 'org', visible: isBossOrAdmin || head },
     { id: 'agents', label: 'Agent 总览', Icon: Network, group: 'org', visible: isBossOrAdmin || head },
 

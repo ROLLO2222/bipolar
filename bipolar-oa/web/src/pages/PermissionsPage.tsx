@@ -4,17 +4,18 @@
  *   以及最终有效项目权限与授权来源清单。
  */
 import React, { useEffect, useState } from 'react';
-import { Lock } from 'lucide-react';
+import { HardDrive, Lock } from 'lucide-react';
 import type {
   DepartmentDto,
   EffectiveProjectPermissionDto,
   MembershipDto,
+  NasEffectivePermissionDto,
   ScopeDimension,
   UserDto,
 } from '../../../src/shared/api.js';
 import { SCOPE_DIMENSION_LABELS } from '../../../src/shared/org.js';
 import { api, ApiError } from '../api.js';
-import { projectTypeLabel, roleLabel } from '../util.js';
+import { formatTime, projectTypeLabel, roleLabel } from '../util.js';
 import {
   Button,
   Chip,
@@ -32,6 +33,7 @@ export function PermissionsPage({ refreshTick }: { refreshTick: number }) {
   const [depts, setDepts] = useState<DepartmentDto[]>([]);
   const [selectedUserId, setSelectedUserId] = useState<number | null>(null);
   const [effectivePerms, setEffectivePerms] = useState<EffectiveProjectPermissionDto[]>([]);
+  const [effectiveNasPerms, setEffectiveNasPerms] = useState<NasEffectivePermissionDto[]>([]);
   const [error, setError] = useState('');
 
   // 分配新任职弹窗
@@ -70,8 +72,14 @@ export function PermissionsPage({ refreshTick }: { refreshTick: number }) {
     if (!selectedUserId) return;
     void api
       .userPermissions(selectedUserId)
-      .then((res) => setEffectivePerms(res.permissions))
-      .catch(() => setEffectivePerms([]));
+      .then((res) => {
+        setEffectivePerms(res.permissions);
+        setEffectiveNasPerms(res.nasPermissions ?? []);
+      })
+      .catch(() => {
+        setEffectivePerms([]);
+        setEffectiveNasPerms([]);
+      });
   }, [selectedUserId, users]);
 
   const selectedUser = users.find((u) => u.id === selectedUserId) ?? null;
@@ -256,6 +264,49 @@ export function PermissionsPage({ refreshTick }: { refreshTick: number }) {
                   </div>
                 )}
               </section>
+
+              {effectiveNasPerms.length > 0 ? (
+                <section className="oa-sub-panel p-4 space-y-3">
+                  <h2 className="m-0 text-[15px] font-bold flex items-center gap-2">
+                    <HardDrive size={15.5} strokeWidth={1.85} style={{ color: 'var(--oa-brand)' }} />
+                    <span>生效 NAS 资料空间权限 ({effectiveNasPerms.length})</span>
+                  </h2>
+                  <div className="space-y-2">
+                    {effectiveNasPerms.map((np) => (
+                      <div key={np.spaceId} className="oa-list-row flex flex-wrap items-center justify-between gap-2">
+                        <div className="min-w-0">
+                          <div className="font-semibold text-[13.5px] flex items-center gap-1.5 flex-wrap">
+                            {np.isSensitive ? (
+                              <Lock
+                                size={13}
+                                strokeWidth={2}
+                                className="shrink-0"
+                                style={{ color: 'var(--oa-danger)' }}
+                                aria-label="敏感空间"
+                              />
+                            ) : null}
+                            <span>{np.name}</span>
+                            <span className="oa-mono text-[11.5px] font-normal" style={{ color: 'var(--oa-text-3)' }}>
+                              {np.slug}
+                            </span>
+                          </div>
+                          <div className="flex flex-wrap gap-1.5 mt-1">
+                            <Chip tone="neutral">{np.source}</Chip>
+                            {np.expiresAt ? (
+                              <Chip tone="warn" className="tabular-nums">
+                                有效期至 {formatTime(np.expiresAt)}
+                              </Chip>
+                            ) : null}
+                          </div>
+                        </div>
+                        <Chip tone={np.accessLevel === 'rw' ? 'brand' : 'neutral'}>
+                          {np.accessLevel === 'rw' ? '读写 rw' : '只读 ro'}
+                        </Chip>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              ) : null}
             </>
           ) : (
             <EmptyState title="请选择左侧员工管理岗位与权限" />

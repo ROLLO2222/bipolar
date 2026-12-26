@@ -25,7 +25,7 @@ COPY --from=builder /app/package.json /app/package-lock.json ./
 RUN npm ci --omit=dev
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/scripts/backup.sh ./scripts/backup.sh
-RUN chmod +x ./scripts/backup.sh && mkdir -p /data /downloads
+RUN chmod +x ./scripts/backup.sh && mkdir -p /data /downloads /nas
 
 VOLUME ["/data", "/downloads"]
 EXPOSE 8787

@@ -9,7 +9,8 @@ export type ErrorCode =
   | 'forbidden'
   | 'conflict'
   | 'guard'
-  | 'unauthorized';
+  | 'unauthorized'
+  | 'payload_too_large';
 
 export type GuardRule = 'G1' | 'G2' | 'G3' | 'G4' | 'G5' | 'G6' | 'G7' | 'G8' | 'G9' | 'G10';
 
@@ -63,6 +64,8 @@ export class HubError extends Error {
         return 409;
       case 'guard':
         return 429;
+      case 'payload_too_large':
+        return 413;
     }
   }
 }
@@ -85,8 +88,12 @@ export function unauthorized(message: string, advice = STOP_AND_TELL_USER): HubE
   return new HubError({ code: 'unauthorized', message, retry: '重试无用', advice });
 }
 
-export function conflict(message: string, advice: string): HubError {
+export function conflict(message: string, advice = '刷新状态后再试。'): HubError {
   return new HubError({ code: 'conflict', message, retry: '原样重试无用', advice });
+}
+
+export function payloadTooLarge(message: string, advice = '请压缩文件或分批上传，或调整 NAS_MAX_UPLOAD_MB 上限。'): HubError {
+  return new HubError({ code: 'payload_too_large', message, retry: '原样重试无用', advice });
 }
 
 export function guardError(

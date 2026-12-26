@@ -85,6 +85,7 @@ export interface RecordAuditInput {
   projectId?: number | null;
   departmentId?: number | null;
   membershipId?: number | null;
+  nasSpaceId?: number | null;
   before?: unknown;
   after?: unknown;
   detail: string;
@@ -143,6 +144,10 @@ const SYSADMIN_CONFIG_ACTIONS = [
   'deny.',
   'changeset.',
   'codedeck.',
+  'nas.mount.',
+  'nas.space.',
+  'nas.grant.',
+  'nas.deny.',
 ];
 
 export class AuditService {
@@ -181,9 +186,9 @@ export class AuditService {
       .prepare(
         `INSERT INTO audit_log(
           ts, actor_type, actor_user_id, actor_agent_id, action,
-          target_type, target_id, project_id, department_id, membership_id,
+          target_type, target_id, project_id, department_id, membership_id, nas_space_id,
           before_json, after_json, change_set_id, confirmed_by_user_id, confirmed_at, confirm_method, detail
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         ts,
@@ -196,6 +201,7 @@ export class AuditService {
         input.projectId ?? null,
         input.departmentId ?? null,
         input.membershipId ?? null,
+        input.nasSpaceId ?? null,
         beforeJson,
         afterJson,
         input.ctx?.changeSetId ?? null,
@@ -208,12 +214,18 @@ export class AuditService {
   }
 
   /** 事务提交后广播审计刷新事件 */
-  emitChanged(meta?: { projectId?: number | null; departmentId?: number | null; actorUserId?: number | null }): void {
+  emitChanged(meta?: {
+    projectId?: number | null;
+    departmentId?: number | null;
+    actorUserId?: number | null;
+    nasSpaceId?: number | null;
+  }): void {
     this.notifier.emit({
       type: 'audit',
       projectId: meta?.projectId ?? null,
       departmentId: meta?.departmentId ?? null,
       actorUserId: meta?.actorUserId ?? null,
+      nasSpaceId: meta?.nasSpaceId ?? null,
     });
   }
 
@@ -249,13 +261,20 @@ export class AuditService {
         where.push(`(a.project_id IS NULL OR a.project_id NOT IN (${hiddenSensitive.map(() => '?').join(',')}))`);
         params.push(...hiddenSensitive);
       }
+      // P0-4：严格屏蔽无权敏感 NAS 空间的审计记录（含文件名与元数据）
+      const hiddenSensitiveNas = policy.listHiddenSensitiveNasSpaceIdsForUser(user.id, this.clock.now());
+      if (hiddenSensitiveNas.length > 0) {
+        where.push(`(a.nas_space_id IS NULL OR a.nas_space_id NOT IN (${hiddenSensitiveNas.map(() => '?').join(',')}))`);
+        params.push(...hiddenSensitiveNas);
+      }
     } else {
-      // 部门负责人 / 跨部门管理者 / 普通员工：仅看本人记录、所负责部门记录（排除无权敏感项目）、及所管项目记录
+      // 部门负责人 / 跨部门管理者 / 普通员工：仅看本人记录、所负责部门记录（排除无权敏感项目/空间）、及所管项目记录
       const headDeptIds = policy.listHeadDepartmentIds(user.id);
       const managedProjectIds = policy.listManagedProjectIdsForUser(user.id);
       const accessibleProjectIds = policy.listReadableProjectIdsForUser(user.id);
       const sensitiveIds = policy.listSensitiveProjectIds();
       const hiddenSensitive = sensitiveIds.filter((id) => !accessibleProjectIds.includes(id));
+      const hiddenSensitiveNas = policy.listHiddenSensitiveNasSpaceIdsForUser(user.id, this.clock.now());
 
       const scopeBranches: string[] = ['a.actor_user_id = ?', 'a.confirmed_by_user_id = ?'];
       params.push(user.id, user.id);
@@ -273,6 +292,10 @@ export class AuditService {
       if (hiddenSensitive.length > 0) {
         where.push(`(a.project_id IS NULL OR a.project_id NOT IN (${hiddenSensitive.map(() => '?').join(',')}))`);
         params.push(...hiddenSensitive);
+      }
+      if (hiddenSensitiveNas.length > 0) {
+        where.push(`(a.nas_space_id IS NULL OR a.nas_space_id NOT IN (${hiddenSensitiveNas.map(() => '?').join(',')}))`);
+        params.push(...hiddenSensitiveNas);
       }
     }
 

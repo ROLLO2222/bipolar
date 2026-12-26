@@ -12,6 +12,7 @@
  * 7. SSE 逐事件与 presence.roomIds 逐项裁剪，零越权泄露。
  */
 import type { DB } from '../db.js';
+import type { Clock } from '../clock.js';
 import type { ChangeEventDto } from '../../shared/api.js';
 import type { EffectiveProjectPermissionDto, GrantLevel } from '../../shared/org.js';
 import type {
@@ -37,7 +38,14 @@ export interface AccessDecision {
 }
 
 export class PolicyEngine {
-  constructor(private readonly db: DB) {}
+  constructor(
+    private readonly db: DB,
+    private readonly clock?: Clock,
+  ) {}
+
+  private now(): number {
+    return this.clock ? this.clock.now() : Date.now();
+  }
 
   getUser(userId: number): UserRow | undefined {
     return this.db.prepare('SELECT * FROM users WHERE id = ?').get(userId) as UserRow | undefined;
@@ -113,6 +121,37 @@ export class PolicyEngine {
   listSensitiveProjectIds(): number[] {
     const rows = this.db.prepare('SELECT id FROM projects WHERE is_sensitive = 1').all() as { id: number }[];
     return rows.map((r) => r.id);
+  }
+
+  /** P0-4：返回对指定用户不可见的敏感 NAS 空间 ID（仅老板或持有老板有效显式 user 授权且未被拒绝者可见） */
+  listHiddenSensitiveNasSpaceIdsForUser(userId: number, nowTs = this.now()): number[] {
+    const user = this.getUser(userId);
+    if (!user || user.role === 'boss') return [];
+    const sensitiveSpaces = this.db
+      .prepare('SELECT id FROM nas_spaces WHERE is_sensitive = 1')
+      .all() as { id: number }[];
+    if (sensitiveSpaces.length === 0) return [];
+    const allowedRows = this.db
+      .prepare(
+        `SELECT g.space_id
+           FROM nas_access_grants g
+           JOIN users creator ON creator.id = g.created_by_user_id
+          WHERE g.subject_type = 'user'
+            AND g.subject_id = ?
+            AND g.revoked_at IS NULL
+            AND (g.expires_at IS NULL OR g.expires_at > ?)
+            AND creator.role = 'boss'
+            AND NOT EXISTS (
+              SELECT 1 FROM nas_access_denies d
+               WHERE d.space_id = g.space_id
+                 AND d.subject_type = 'user'
+                 AND d.subject_id = ?
+                 AND d.lifted_at IS NULL
+            )`,
+      )
+      .all(userId, nowTs, userId) as { space_id: number }[];
+    const allowedSet = new Set(allowedRows.map((r) => r.space_id));
+    return sensitiveSpaces.map((s) => s.id).filter((id) => !allowedSet.has(id));
   }
 
   hasActiveDeny(resourceType: 'project' | 'room', resourceId: number, subjectType: 'user' | 'agent', subjectId: number): boolean {
@@ -629,6 +668,24 @@ export class PolicyEngine {
     if (sensitiveGrant) {
       return { allowed: false, reason: '该员工持有敏感项目授权，密码重置须由老板操作' };
     }
+    // P0-2：目标员工若持有任何敏感 NAS 空间的有效未过期授权，同样禁止管理员重置密码（防间接接管）
+    const sensitiveNasGrant = this.db
+      .prepare(
+        `SELECT 1
+           FROM nas_access_grants g
+           JOIN nas_spaces s ON s.id = g.space_id
+          WHERE s.is_sensitive = 1
+            AND s.status = 'active'
+            AND g.revoked_at IS NULL
+            AND (g.expires_at IS NULL OR g.expires_at > ?)
+            AND g.subject_type = 'user'
+            AND g.subject_id = ?
+          LIMIT 1`,
+      )
+      .get(this.now(), target.id);
+    if (sensitiveNasGrant) {
+      return { allowed: false, reason: '该员工持有敏感 NAS 资料空间授权，密码重置须由老板操作' };
+    }
     return { allowed: true };
   }
 
@@ -754,6 +811,9 @@ export class PolicyEngine {
       }
       case 'audit': {
         if (user.role === 'boss') return { type: 'audit' };
+        if (ev.nasSpaceId && this.listHiddenSensitiveNasSpaceIdsForUser(user.id).includes(ev.nasSpaceId)) {
+          return null;
+        }
         if (ev.actorUserId === user.id) return { type: 'audit' };
         if (user.role === 'sysadmin') {
           if (ev.projectId) {
@@ -770,6 +830,12 @@ export class PolicyEngine {
           return { type: 'audit' };
         }
         return null;
+      }
+      case 'nas': {
+        if (ev.spaceId && this.listHiddenSensitiveNasSpaceIdsForUser(user.id).includes(ev.spaceId)) {
+          return null;
+        }
+        return { type: 'nas' };
       }
     }
   }

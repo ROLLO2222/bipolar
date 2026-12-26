@@ -19,6 +19,10 @@ import {
   formatInbox,
   formatJoin,
   formatListRooms,
+  formatNasListFiles,
+  formatNasReadFile,
+  formatNasSpaces,
+  formatNasWriteFile,
   formatQueryOrg,
   formatReadThread,
   formatResolve,
@@ -270,6 +274,77 @@ export function createMcpServer(service: BipolarService, actor: McpActor, baseUr
       },
       ({ change_set }) =>
         runTool(() => formatChangeSetStatus(service.changeset.getChangeSetStatusForAgent(actor, change_set))),
+    );
+  }
+
+  // =========================================================================
+  // 4 个受控 NAS 文件权限网关工具（P0-5：仅当 NAS_ALLOWED_ROOTS 已配置且为新体系 Agent 时按需注册）
+  // =========================================================================
+
+  if (actor.kind === 'agent' && service.nas.isEnabled()) {
+    server.registerTool(
+      'nas_list_spaces',
+      {
+        description: '列出当前 Agent 有权访问的企业 NAS 目录空间（严格按部门、员工与岗位 Agent 四维权限裁剪，无权敏感空间自动隐藏）。',
+        inputSchema: {},
+      },
+      () => runTool(async () => formatNasSpaces(await service.nas.listSpacesForAgent(actor))),
+    );
+
+    server.registerTool(
+      'nas_list_files',
+      {
+        description: '列出指定受权 NAS 空间内的文件和子目录（自动过滤群晖元数据与符号链接）。',
+        inputSchema: {
+          space: z.union([z.number().int().positive(), z.string()]).describe('NAS 空间 slug 或 ID'),
+          path: z.string().optional().describe('空间内相对子目录路径，留空列举空间根目录'),
+        },
+      },
+      ({ space, path }) =>
+        runTool(async () => {
+          const r = await service.nas.listFiles({ kind: 'mcp', actor }, space, path);
+          return formatNasListFiles({
+            space: r.space,
+            currentPath: r.currentPath,
+            entries: r.entries,
+            level: r.decision.level ?? 'ro',
+          });
+        }),
+    );
+
+    server.registerTool(
+      'nas_read_file',
+      {
+        description: '读取受权 NAS 空间内的文本文件（如设计需求说明、文案、JSON/Markdown/代码；二进制文件仅返回元信息）。',
+        inputSchema: {
+          space: z.union([z.number().int().positive(), z.string()]).describe('NAS 空间 slug 或 ID'),
+          path: z.string().describe('空间内文件相对路径，例如 2026-winter/brief.md'),
+        },
+      },
+      ({ space, path }) =>
+        runTool(async () => {
+          const r = await service.nas.readTextFile({ kind: 'mcp', actor }, space, path);
+          const sp = service.nas.resolveSpaceByIdOrSlug(space);
+          return formatNasReadFile(sp?.slug ?? String(space), r);
+        }),
+    );
+
+    server.registerTool(
+      'nas_write_file',
+      {
+        description: '在拥有读写权限（rw）的受权 NAS 空间内新建或更新文本文件（如方案文档、脚本、清单；禁止覆写二进制或超 1MB 文件，受 G9 全局暂停约束）。',
+        inputSchema: {
+          space: z.union([z.number().int().positive(), z.string()]).describe('NAS 空间 slug 或 ID'),
+          path: z.string().describe('空间内文件相对路径'),
+          content: z.string().describe('UTF-8 文本内容'),
+        },
+      },
+      ({ space, path, content }) =>
+        runTool(async () => {
+          const r = await service.nas.writeTextFile({ kind: 'mcp', actor }, space, path, content);
+          const sp = service.nas.resolveSpaceByIdOrSlug(space);
+          return formatNasWriteFile(sp?.slug ?? String(space), r);
+        }),
     );
   }
 

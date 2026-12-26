@@ -66,7 +66,12 @@ export interface TestEnv {
   close(): void;
 }
 
-export function createTestEnv(opts?: { adminPassword?: string; waitMaxSeconds?: number }): TestEnv {
+export function createTestEnv(opts?: {
+  adminPassword?: string;
+  waitMaxSeconds?: number;
+  nasAllowedRoots?: string[];
+  nasMaxUploadBytes?: number;
+}): TestEnv {
   const clock = new FakeClock();
   const adminPassword = opts?.adminPassword ?? 'AdminPass#2026';
   const db = openDatabase(':memory:', { initAdminPassword: adminPassword, now: () => clock.now() });
@@ -84,6 +89,10 @@ export function createTestEnv(opts?: { adminPassword?: string; waitMaxSeconds?: 
     trustProxy: false,
     brandName: 'Bipolar OA',
     brandSubtitle: '智能协同办公平台',
+    nasAllowedRoots: opts?.nasAllowedRoots ?? [],
+    nasMaxUploadBytes: opts?.nasMaxUploadBytes ?? 100 * 1024 * 1024,
+    nasMaxAgentReadBytes: 256 * 1024,
+    nasMaxAgentWriteBytes: 1024 * 1024,
   };
   const service = new BipolarService(db, clock, config, '1.0.0-test');
   const adminUser = db.prepare("SELECT * FROM users WHERE username = 'admin'").get() as UserRow;
@@ -114,7 +123,11 @@ export interface HttpTestServer {
   close(): Promise<void>;
 }
 
-export async function startHttpTestServer(opts?: { waitMaxSeconds?: number }): Promise<HttpTestServer> {
+export async function startHttpTestServer(opts?: {
+  waitMaxSeconds?: number;
+  nasAllowedRoots?: string[];
+  nasMaxUploadBytes?: number;
+}): Promise<HttpTestServer> {
   const env = createTestEnv(opts);
   let baseUrl = '';
   const app = createApp(env.service, { getFallbackBaseUrl: () => baseUrl });

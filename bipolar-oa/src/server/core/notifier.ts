@@ -22,7 +22,8 @@ export type InternalEvent =
   | { type: 'agents'; userId?: number; departmentId?: number | null }
   | { type: 'changeset'; changeSetId: number; ownerUserId: number; approverUserId: number | null; approverRole: 'owner' | 'boss' }
   | { type: 'events'; projectId?: number | null; roomId?: number | null }
-  | { type: 'audit'; projectId?: number | null; departmentId?: number | null; actorUserId?: number | null }
+  | { type: 'audit'; projectId?: number | null; departmentId?: number | null; actorUserId?: number | null; nasSpaceId?: number | null }
+  | { type: 'nas'; spaceId?: number | null }
   | { type: 'authz_changed'; userIds?: number[] };
 
 export class Notifier {

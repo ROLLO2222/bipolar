@@ -22,6 +22,13 @@ import type {
   CodeDeckSandboxMode,
   CodeDeckSharedAccessMode,
 } from '../../shared/codedeck.js';
+import type {
+  NasAccessLevel,
+  NasDenySubjectType,
+  NasGrantSubjectType,
+  NasProtocol,
+  NasSpaceType,
+} from '../../shared/nas.js';
 
 export interface AuthedRequest extends Request {
   user?: UserRow;
@@ -223,7 +230,8 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     asyncHandler((req, res) => {
       const user = service.org.hydrateUser(req.user!);
       const permissions = service.policy.listEffectivePermissionsForUser(req.user!.id);
-      res.json({ user, permissions });
+      const nasPermissions = service.nas.listEffectiveNasPermissionsForUser(req.user!.id);
+      res.json({ user, permissions, nasPermissions });
     }),
   );
 
@@ -782,6 +790,7 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       res.json({
         user: service.org.hydrateUser(target),
         permissions: service.policy.listEffectivePermissionsForUser(userId),
+        nasPermissions: service.nas.listEffectiveNasPermissionsForUser(userId),
       });
     }),
   );
@@ -1198,6 +1207,306 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     asyncHandler(async (req, res) => {
       service.policy.requireAdminOrBoss(req.user!, '刷新待补偿的 CodeDeck 撤销队列');
       res.json(await service.codedeck.flushPendingRevocations());
+    }),
+  );
+
+  // -------------------------------------------------------------------------
+  // NAS 文件权限网关（挂载卷/动态目录空间/跨部门授权与拒绝/受控文件浏览预览上传下载）
+  // -------------------------------------------------------------------------
+
+  router.get(
+    '/nas/status',
+    asyncHandler((req, res) => {
+      res.json(service.nas.getStatus(req.user!));
+    }),
+  );
+
+  router.get(
+    '/nas/mounts',
+    asyncHandler(async (req, res) => {
+      res.json({ mounts: await service.nas.listMounts(req.user!) });
+    }),
+  );
+
+  router.post(
+    '/nas/mounts',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        name?: string;
+        rootPath?: string;
+        protocol?: NasProtocol;
+        nasHost?: string;
+        shareName?: string;
+      };
+      const mount = await service.nas.createMount(req.user!, {
+        name: body.name ?? '',
+        rootPath: body.rootPath ?? '',
+        protocol: body.protocol,
+        nasHost: body.nasHost,
+        shareName: body.shareName,
+      });
+      res.status(201).json({ mount });
+    }),
+  );
+
+  router.patch(
+    '/nas/mounts/:id',
+    asyncHandler(async (req, res) => {
+      const mountId = intParam(req.params.id, 'mountId');
+      const body = (req.body ?? {}) as {
+        name?: string;
+        status?: 'active' | 'disabled';
+        nasHost?: string;
+        shareName?: string;
+      };
+      const mount = await service.nas.updateMount(req.user!, mountId, body);
+      res.json({ mount });
+    }),
+  );
+
+  router.get(
+    '/nas/mounts/:id/browse',
+    asyncHandler(async (req, res) => {
+      const mountId = intParam(req.params.id, 'mountId');
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(await service.nas.browseMountDirectories(req.user!, mountId, relPath));
+    }),
+  );
+
+  router.get(
+    '/nas/spaces',
+    asyncHandler(async (req, res) => {
+      const mode = req.query.mode === 'manage' ? 'manage' : 'accessible';
+      res.json({ spaces: await service.nas.listSpaces(req.user!, mode) });
+    }),
+  );
+
+  router.post(
+    '/nas/spaces',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        mountId?: number;
+        slug?: string;
+        name?: string;
+        relativePath?: string;
+        spaceType?: NasSpaceType;
+        departmentId?: number | null;
+        defaultAccess?: NasAccessLevel;
+        isSensitive?: boolean;
+        autoApproveRoByBrain?: boolean;
+        description?: string;
+        createDirIfMissing?: boolean;
+      };
+      const space = await service.nas.createSpace(req.user!, {
+        mountId: Number(body.mountId),
+        slug: body.slug ?? '',
+        name: body.name ?? '',
+        relativePath: body.relativePath ?? '',
+        spaceType: body.spaceType ?? 'shared',
+        departmentId: body.departmentId ?? null,
+        defaultAccess: body.defaultAccess,
+        isSensitive: body.isSensitive,
+        autoApproveRoByBrain: body.autoApproveRoByBrain,
+        description: body.description,
+        createDirIfMissing: body.createDirIfMissing,
+      });
+      res.status(201).json({ space });
+    }),
+  );
+
+  router.patch(
+    '/nas/spaces/:id',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as {
+        name?: string;
+        spaceType?: NasSpaceType;
+        departmentId?: number | null;
+        defaultAccess?: NasAccessLevel;
+        isSensitive?: boolean;
+        autoApproveRoByBrain?: boolean;
+        description?: string;
+        status?: 'active' | 'archived';
+      };
+      const space = await service.nas.updateSpace(req.user!, spaceId, body);
+      res.json({ space });
+    }),
+  );
+
+  router.get(
+    '/nas/spaces/:id/grants',
+    asyncHandler((req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      res.json({ grants: service.nas.listGrants(req.user!, spaceId) });
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/grants',
+    asyncHandler((req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as {
+        subjectType?: NasGrantSubjectType;
+        subjectId?: number;
+        accessLevel?: NasAccessLevel;
+        expiresAt?: number | null;
+        reason?: string;
+      };
+      const grant = service.nas.grantAccess(req.user!, {
+        spaceId,
+        subjectType: body.subjectType as NasGrantSubjectType,
+        subjectId: Number(body.subjectId ?? 0),
+        accessLevel: body.accessLevel,
+        expiresAt: body.expiresAt ?? null,
+        reason: body.reason,
+      });
+      res.status(201).json({ grant });
+    }),
+  );
+
+  router.post(
+    '/nas/grants/:id/revoke',
+    asyncHandler((req, res) => {
+      const grantId = intParam(req.params.id, 'grantId');
+      res.json(service.nas.revokeGrant(req.user!, grantId));
+    }),
+  );
+
+  router.get(
+    '/nas/spaces/:id/denies',
+    asyncHandler((req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      res.json({ denies: service.nas.listDenies(req.user!, spaceId) });
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/denies',
+    asyncHandler((req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as {
+        subjectType?: NasDenySubjectType;
+        subjectId?: number;
+        reason?: string;
+      };
+      const deny = service.nas.createDeny(req.user!, {
+        spaceId,
+        subjectType: body.subjectType as NasDenySubjectType,
+        subjectId: Number(body.subjectId),
+        reason: body.reason,
+      });
+      res.status(201).json({ deny });
+    }),
+  );
+
+  router.post(
+    '/nas/denies/:id/lift',
+    asyncHandler((req, res) => {
+      const denyId = intParam(req.params.id, 'denyId');
+      res.json(service.nas.liftDeny(req.user!, denyId));
+    }),
+  );
+
+  router.get(
+    '/nas/spaces/:id/files',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(await service.nas.listFilesForUserDto(req.user!, spaceId, relPath));
+    }),
+  );
+
+  router.get(
+    '/nas/spaces/:id/preview',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const result = await service.nas.resolvePreviewForUser(req.user!, spaceId, relPath);
+      if (result.mode === 'image') {
+        // P0-6：仅内联白名单光栅图，强制严格 CSP + nosniff
+        res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'");
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('Content-Type', result.mime);
+        res.setHeader('Content-Disposition', 'inline');
+        res.sendFile(result.realFile, (err) => {
+          if (err && !res.headersSent) {
+            res.status(500).json({ error: '图片预览加载失败，请稍后重试。' });
+          }
+        });
+        return;
+      }
+      res.json(result);
+    }),
+  );
+
+  router.get(
+    '/nas/spaces/:id/download',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      const { realFile, filename } = await service.nas.resolveDownloadForUser(req.user!, spaceId, relPath);
+      req.setTimeout(0);
+      res.setTimeout(0);
+      res.removeHeader('Pragma');
+      res.setHeader('Cache-Control', 'private, no-cache');
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.download(realFile, filename, (err) => {
+        if (err && !res.headersSent) {
+          res.status(500).json({ error: '文件下载传输中断，请稍后重试。' });
+        }
+      });
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/upload',
+    asyncHandler(async (req, res) => {
+      if (req.readableEnded) {
+        throw invalid('上传请求须使用 application/octet-stream 原始二进制流，不可使用 JSON 请求体。');
+      }
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const dir = typeof req.query.dir === 'string' ? req.query.dir : '';
+      const name = typeof req.query.name === 'string' ? req.query.name : '';
+      req.setTimeout(0);
+      res.setTimeout(0);
+      try {
+        const result = await service.nas.saveUploadedStream(req.user!, spaceId, dir, name, req);
+        res.status(201).json(result);
+      } catch (e) {
+        if (e instanceof HubError && e.httpStatus === 413) {
+          res.setHeader('Connection', 'close');
+        }
+        throw e;
+      }
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/mkdir',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as { dir?: string; name?: string };
+      const result = await service.nas.createDirectory(req.user!, spaceId, body.dir, body.name ?? '');
+      res.status(201).json(result);
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/rename',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as { path?: string; newName?: string };
+      const result = await service.nas.renameEntry(req.user!, spaceId, body.path ?? '', body.newName ?? '');
+      res.json(result);
+    }),
+  );
+
+  router.delete(
+    '/nas/spaces/:id/entry',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const relPath = typeof req.query.path === 'string' ? req.query.path : '';
+      res.json(await service.nas.deleteEntry(req.user!, spaceId, relPath));
     }),
   );
 

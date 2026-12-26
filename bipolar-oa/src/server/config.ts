@@ -25,6 +25,14 @@ export interface Config {
   codedeckAllowPrivateHosts?: boolean;
   /** 生产环境内网部署时显式放行的 CodeDeck 主机白名单（逗号分隔 hostname） */
   codedeckAllowedHosts?: string[];
+  /** NAS 文件权限网关允许挂载的宿主机根目录白名单（默认空数组即关闭，Fail-Closed） */
+  nasAllowedRoots: string[];
+  /** 网页端单文件最大上传字节数（默认 100MB） */
+  nasMaxUploadBytes: number;
+  /** Agent MCP 单次读取文本文件最大字节数（默认 256KB） */
+  nasMaxAgentReadBytes: number;
+  /** Agent MCP 单次写入文本文件最大字节数（默认 1MB） */
+  nasMaxAgentWriteBytes: number;
 }
 
 export class ConfigError extends Error {}
@@ -89,5 +97,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
       .split(',')
       .map((s) => s.trim().toLowerCase())
       .filter(Boolean),
+    nasAllowedRoots: (env.NAS_ALLOWED_ROOTS ?? '')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .map((s) => path.resolve(s)),
+    nasMaxUploadBytes: env.NAS_MAX_UPLOAD_BYTES
+      ? intEnv(env, 'NAS_MAX_UPLOAD_BYTES', 100 * 1024 * 1024, 1024, 2048 * 1024 * 1024)
+      : intEnv(env, 'NAS_MAX_UPLOAD_MB', 100, 1, 2048) * 1024 * 1024,
+    nasMaxAgentReadBytes: env.NAS_MAX_AGENT_READ_BYTES
+      ? intEnv(env, 'NAS_MAX_AGENT_READ_BYTES', 256 * 1024, 1024, 4 * 1024 * 1024)
+      : intEnv(env, 'NAS_MAX_AGENT_READ_KB', 256, 1, 4096) * 1024,
+    nasMaxAgentWriteBytes: env.NAS_MAX_AGENT_WRITE_BYTES
+      ? intEnv(env, 'NAS_MAX_AGENT_WRITE_BYTES', 1024 * 1024, 1024, 10 * 1024 * 1024)
+      : intEnv(env, 'NAS_MAX_AGENT_WRITE_KB', 1024, 1, 10240) * 1024,
   };
 }

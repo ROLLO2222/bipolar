@@ -1,0 +1,138 @@
+/**
+ * NAS 文件权限网关共享类型定义（前后端共用）。
+ */
+
+export type NasProtocol = 'local' | 'smb' | 'nfs';
+export type NasSpaceType = 'department' | 'company' | 'shared';
+export type NasAccessLevel = 'ro' | 'rw';
+export type NasGrantSubjectType = 'user' | 'department' | 'agent' | 'company';
+export type NasDenySubjectType = 'user' | 'agent';
+
+export interface NasMountDto {
+  id: number;
+  name: string;
+  rootPath: string;
+  protocol: NasProtocol;
+  nasHost: string;
+  shareName: string;
+  status: 'active' | 'disabled';
+  online: boolean;
+  offlineReason: string | null;
+  totalBytes: number | null;
+  freeBytes: number | null;
+  spaceCount: number;
+  version: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NasSpaceDto {
+  id: number;
+  mountId: number;
+  mountName: string;
+  mountOnline: boolean;
+  slug: string;
+  name: string;
+  relativePath: string;
+  spaceType: NasSpaceType;
+  departmentId: number | null;
+  departmentName: string | null;
+  defaultAccess: NasAccessLevel;
+  isSensitive: boolean;
+  autoApproveRoByBrain: boolean;
+  description: string;
+  status: 'active' | 'archived';
+  version: number;
+  /** 当前调用用户对该空间的实际生效访问级别（管理列表中无内容访问权时可为 null） */
+  myAccess: NasAccessLevel | null;
+  myAccessReason: string | null;
+  myExpiresAt: number | null;
+  canManage: boolean;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface NasAccessGrantDto {
+  id: number;
+  spaceId: number;
+  subjectType: NasGrantSubjectType;
+  subjectId: number;
+  subjectName: string;
+  accessLevel: NasAccessLevel;
+  expiresAt: number | null;
+  expired: boolean;
+  reason: string;
+  createdByUserId: number | null;
+  createdByName: string | null;
+  createdAt: number;
+  revokedAt: number | null;
+}
+
+export interface NasAccessDenyDto {
+  id: number;
+  spaceId: number;
+  subjectType: NasDenySubjectType;
+  subjectId: number;
+  subjectName: string;
+  reason: string;
+  createdByUserId: number | null;
+  createdByName: string | null;
+  createdAt: number;
+  liftedAt: number | null;
+}
+
+export interface NasFileEntryDto {
+  name: string;
+  relativePath: string;
+  kind: 'dir' | 'file';
+  sizeBytes: number;
+  mtimeMs: number;
+  extension: string;
+  previewKind: 'none' | 'text' | 'image';
+}
+
+export interface NasDirListingDto {
+  space: NasSpaceDto;
+  currentPath: string;
+  entries: NasFileEntryDto[];
+  maxUploadBytes: number;
+}
+
+export interface NasTextPreviewDto {
+  kind: 'text';
+  name: string;
+  relativePath: string;
+  sizeBytes: number;
+  truncated: boolean;
+  content: string;
+}
+
+export interface NasMountBrowseDto {
+  mountId: number;
+  currentPath: string;
+  dirs: {
+    name: string;
+    relativePath: string;
+    boundSpaceId: number | null;
+    boundSpaceName: string | null;
+  }[];
+}
+
+export interface NasEffectivePermissionDto {
+  spaceId: number;
+  slug: string;
+  name: string;
+  spaceType: NasSpaceType;
+  isSensitive: boolean;
+  accessLevel: NasAccessLevel;
+  expiresAt: number | null;
+  source: string;
+}
+
+export interface NasStatusDto {
+  enabled: boolean;
+  allowedRoots: string[];
+  maxUploadBytes: number;
+  maxAgentReadBytes: number;
+  maxAgentWriteBytes: number;
+}

@@ -20,6 +20,8 @@ import type {
 } from './chat.js';
 import type { QueryOrgResult, SubmitChangeSetResult } from './changeset.js';
 import type { ChangeSetDto } from '../../shared/changeset.js';
+import type { NasAccessLevel, NasFileEntryDto, NasTextPreviewDto } from '../../shared/nas.js';
+import type { NasSpaceRow } from './nas.js';
 
 export const SERVER_INSTRUCTIONS = `Bipolar OA：企业内多部门员工的 AI Agent 与老板总大脑在受权协作空间里互相协同，员工可在网页端与实时流转看板随时查看、实名插话与确认。
 规则：
@@ -277,6 +279,14 @@ export function formatQueryOrg(r: QueryOrgResult): string {
   for (const p of r.projects) {
     lines.push(`- proj#${p.id} ${p.slug}「${p.name}」（${p.projectType}${p.isSensitive ? '·敏感' : ''}）`);
   }
+  if (r.nasSpaces && r.nasSpaces.length > 0) {
+    lines.push(`当前 Agent 有权访问的 NAS 资料空间（${r.nasSpaces.length}）：`);
+    for (const s of r.nasSpaces) {
+      lines.push(
+        `- nas#${s.id} ${s.slug}「${s.name}」（${s.spaceType}${s.isSensitive ? '·敏感' : ''} · ${s.accessLevel === 'rw' ? '读写' : '只读'}）`,
+      );
+    }
+  }
   return lines.join('\n');
 }
 
@@ -313,4 +323,81 @@ export function formatChangeSetStatus(cs: ChangeSetDto): string {
     lines.push(`- [${it.itemId}] (${it.status}) ${it.serverSummary}${out}`);
   }
   return lines.join('\n');
+}
+
+// ---------------------------------------------------------------------------
+// 4 个 NAS 文件权限网关 MCP 工具紧凑格式化（仅 NAS_ALLOWED_ROOTS 启用时注册）
+// ---------------------------------------------------------------------------
+
+function formatBytesCompact(n: number): string {
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  if (n < 1024 * 1024 * 1024) return `${(n / 1024 / 1024).toFixed(1)} MB`;
+  return `${(n / 1024 / 1024 / 1024).toFixed(2)} GB`;
+}
+
+export function formatNasSpaces(
+  items: { space: NasSpaceRow; level: NasAccessLevel; expiresAt: number | null; source: string }[],
+): string {
+  if (items.length === 0) {
+    return '当前 Agent 没有已授权访问的 NAS 资料空间。如需跨部门读取其他部门目录，可通过 submit_change_set 提交 grant_nas_access 申请由老板审批。';
+  }
+  const lines: string[] = [`当前 Agent 有权访问的 NAS 资料空间（${items.length}）：`];
+  for (const { space, level, expiresAt, source } of items) {
+    const typeTag =
+      space.is_sensitive === 1
+        ? '敏感空间'
+        : space.space_type === 'department'
+          ? '部门空间'
+          : space.space_type === 'company'
+            ? '全公司空间'
+            : '专项共享';
+    const exp = expiresAt ? ` · 有效期至 ${new Date(expiresAt).toLocaleString('zh-CN')}` : '';
+    lines.push(
+      `- ${space.slug}（#${space.id}「${space.name}」· ${typeTag} · ${level === 'rw' ? '读写 rw' : '只读 ro'} · ${source}${exp}）`,
+    );
+    if (space.description) lines.push(`  说明：${space.description}`);
+  }
+  lines.push('使用 nas_list_files(space, path?) 浏览目录；nas_read_file(space, path) 读取文本文件。');
+  return lines.join('\n');
+}
+
+export function formatNasListFiles(r: {
+  space: NasSpaceRow;
+  currentPath: string;
+  entries: NasFileEntryDto[];
+  level: NasAccessLevel;
+}): string {
+  const loc = r.currentPath ? `${r.space.slug}/${r.currentPath}` : `${r.space.slug}/`;
+  const lines: string[] = [`NAS 目录 ${loc}（${r.space.name} · 权限：${r.level === 'rw' ? '读写' : '只读'}）：`];
+  if (r.entries.length === 0) {
+    lines.push('（当前目录为空）');
+    return lines.join('\n');
+  }
+  for (const e of r.entries) {
+    if (e.kind === 'dir') {
+      lines.push(`- [目录] ${e.name}/  (${e.relativePath})`);
+    } else {
+      lines.push(`- [文件] ${e.name} · ${formatBytesCompact(e.sizeBytes)}  (${e.relativePath})`);
+    }
+  }
+  return lines.join('\n');
+}
+
+export function formatNasReadFile(
+  spaceSlug: string,
+  res:
+    | { kind: 'text'; preview: NasTextPreviewDto }
+    | { kind: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string },
+): string {
+  if (res.kind === 'binary') {
+    return `文件 ${spaceSlug}/${res.relativePath} 为二进制格式（${res.extension || '未知'} · ${formatBytesCompact(res.sizeBytes)}），不支持文本直读。请告知员工在网页端「NAS 资料库」预览或下载。`;
+  }
+  const p = res.preview;
+  const header = `文件 ${spaceSlug}/${p.relativePath}（${formatBytesCompact(p.sizeBytes)}${p.truncated ? ' · 已截断仅显示前段' : ''}）：`;
+  return `${header}\n\`\`\`\n${p.content}\n\`\`\``;
+}
+
+export function formatNasWriteFile(spaceSlug: string, res: { relativePath: string; sizeBytes: number; overwritten: boolean }): string {
+  return `已${res.overwritten ? '覆盖更新' : '新建写入'} NAS 文件 ${spaceSlug}/${res.relativePath}（${formatBytesCompact(res.sizeBytes)}）。操作已写入只追加审计日志。`;
 }

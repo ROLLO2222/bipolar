@@ -6,6 +6,7 @@ export * from './agent.js';
 export * from './chat.js';
 export * from './changeset.js';
 export * from './audit.js';
+export * from './nas.js';
 export * from './codedeck.js';
 
 /** 桌面客户端单个平台安装包元数据 */
@@ -47,4 +48,5 @@ export type ChangeEventDto =
   | { type: 'changeset'; changeSetId: number }
   | { type: 'events' }
   | { type: 'audit' }
+  | { type: 'nas' }
   | { type: 'authz_changed' };

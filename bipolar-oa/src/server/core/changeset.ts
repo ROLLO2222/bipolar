@@ -19,6 +19,8 @@ import type { PolicyEngine } from './policy.js';
 import type { CodeDeckRevocationHooks, OrgService } from './org.js';
 import type { AgentService } from './agents.js';
 import type { ChatService } from './chat.js';
+import type { NasService } from './nas.js';
+import type { NasAccessLevel, NasGrantSubjectType } from '../../shared/nas.js';
 import { DEFAULT_LIMITS, isLimitRelaxed, validateLimitValue, type Limits } from './limits.js';
 import type {
   ChangeSetApproveResultDto,
@@ -92,6 +94,17 @@ const VALID_OPS = new Set<ChangeSetOp>([
   'revoke_token',
   'disable_agent',
   'enable_agent',
+  'grant_nas_access',
+  'revoke_nas_access',
+]);
+
+const ALLOWED_VERSION_TABLES = new Set([
+  'departments',
+  'users',
+  'projects',
+  'agents',
+  'nas_spaces',
+  'nas_mounts',
 ]);
 
 interface StoredChangeSetItem {
@@ -103,7 +116,11 @@ interface StoredChangeSetItem {
   serverSummary: string;
   params: Record<string, unknown>;
   /** 冻结的关键目标版本号，用于批准前 TOCTOU 乐观锁校验 */
-  expectedVersions: { table: 'departments' | 'users' | 'projects' | 'agents'; id: number; version: number }[];
+  expectedVersions: {
+    table: 'departments' | 'users' | 'projects' | 'agents' | 'nas_spaces' | 'nas_mounts';
+    id: number;
+    version: number;
+  }[];
   status: 'pending' | 'executed' | 'rejected' | 'failed';
   outputIds?: Record<string, number>;
   error?: string;
@@ -150,6 +167,15 @@ export interface QueryOrgResult {
     isSensitive: boolean;
     accessMode: string;
   }[];
+  nasSpaces?: {
+    id: number;
+    slug: string;
+    name: string;
+    spaceType: string;
+    departmentId: number | null;
+    isSensitive: boolean;
+    accessLevel: NasAccessLevel;
+  }[];
 }
 
 function isRefObj(v: unknown): v is ChangeSetRef {
@@ -174,6 +200,7 @@ export class ChangeSetService {
     private readonly org: OrgService,
     private readonly agents: AgentService,
     private readonly chat: ChatService,
+    private readonly nas?: NasService,
   ) {}
 
   setCodeDeckRevocationHooks(hooks: CodeDeckRevocationHooks): void {
@@ -322,6 +349,29 @@ export class ChangeSetService {
         accessMode: p.access_mode,
       }));
 
+    // 若已启用 NAS 权限网关，同时按当前 Agent 四维权限返回有权访问的 NAS 空间摘要
+    let nasSpaces: QueryOrgResult['nasSpaces'];
+    if (this.nas?.isEnabled()) {
+      const spaceRows = this.db
+        .prepare("SELECT * FROM nas_spaces WHERE status = 'active' ORDER BY id ASC")
+        .all() as import('./nas.js').NasSpaceRow[];
+      nasSpaces = [];
+      for (const s of spaceRows) {
+        const dec = this.nas.evaluateAgentNasAccess(actor, s);
+        if (dec.allowed && dec.level) {
+          nasSpaces.push({
+            id: s.id,
+            slug: s.slug,
+            name: s.name,
+            spaceType: s.space_type,
+            departmentId: s.department_id,
+            isSensitive: s.is_sensitive === 1,
+            accessLevel: dec.level,
+          });
+        }
+      }
+    }
+
     return {
       scopeNote: fullOrgVisible
         ? '已返回公司活跃组织架构、基础岗位职责及当前 Agent 有权访问的协作空间（无权敏感项目已隐藏）。'
@@ -334,6 +384,7 @@ export class ChangeSetService {
       })),
       members,
       projects: visibleProjects,
+      nasSpaces,
     };
   }
 
@@ -858,10 +909,13 @@ export class ChangeSetService {
 
       const items = JSON.parse(row.items_json) as StoredChangeSetItem[];
 
-      // 4. TOCTOU 乐观锁版本校验：若关键目标在提交后已被外部修改，拒绝旧快照执行（B7）
+      // 4. TOCTOU 乐观锁版本校验：若关键目标在提交后已被外部修改，拒绝旧快照执行（B7 + P1-2 表名白名单）
       for (const item of items) {
         if (item.status !== 'pending') continue;
         for (const ev of item.expectedVersions) {
+          if (!ALLOWED_VERSION_TABLES.has(ev.table)) {
+            throw invalid(`非法的乐观锁目标表：${String(ev.table)}`);
+          }
           const cur = this.db.prepare(`SELECT version FROM ${ev.table} WHERE id = ?`).get(ev.id) as
             | { version: number }
             | undefined;
@@ -953,6 +1007,7 @@ export class ChangeSetService {
     this.notifier.emit({ type: 'agents' });
     this.notifier.emit({ type: 'global' });
     this.notifier.emit({ type: 'authz_changed' });
+    this.notifier.emit({ type: 'nas' });
     this.audit.emitChanged({ actorUserId: approverUser.id });
 
     return {
@@ -1880,6 +1935,148 @@ export class ChangeSetService {
         serverSummary = `${op === 'disable_agent' ? '停用' : '重新启用'} Agent「${label}」`;
         break;
       }
+      case 'grant_nas_access': {
+        if (!this.nas || !this.nas.isEnabled()) {
+          throw forbidden(`${itemId}: NAS 文件权限网关尚未启用，无法提交 NAS 授权申请。`);
+        }
+        const rawSpace = raw.spaceId ?? raw.space;
+        if (rawSpace === undefined || rawSpace === null || String(rawSpace).trim() === '') {
+          throw invalid(`${itemId}: 缺少目标 NAS 空间 spaceId 或 slug。`);
+        }
+        const space = this.nas.resolveSpaceByIdOrSlug(
+          typeof rawSpace === 'number' ? rawSpace : String(rawSpace),
+        );
+        // P0-4：敏感空间或不存在空间对非老板跨部申请抛同形 notFound 防存在性枚举
+        if (!space || space.status !== 'active') {
+          throw notFound(`${itemId}: 目标 NAS 空间不存在或不可申请。`);
+        }
+        const canManage = this.nas.canUserManageSpace(owner, space);
+        if (!canManage && space.is_sensitive === 1) {
+          throw notFound(`${itemId}: 目标 NAS 空间不存在或不可申请。`);
+        }
+
+        const subjectType = String(raw.subjectType ?? '').trim() as NasGrantSubjectType;
+        if (!['user', 'department', 'agent', 'company'].includes(subjectType)) {
+          throw invalid(`${itemId}: 无效的 NAS 授权主体类型。`);
+        }
+        const accessLevel: NasAccessLevel = raw.accessLevel === 'rw' ? 'rw' : 'ro';
+        const now = this.clock.now();
+        let expiresAt: number | null = null;
+        if (raw.expiresAt !== undefined && raw.expiresAt !== null) {
+          expiresAt = Number(raw.expiresAt);
+        } else if (raw.durationHours !== undefined && raw.durationHours !== null) {
+          const hrs = Number(raw.durationHours);
+          if (!Number.isFinite(hrs) || hrs <= 0 || hrs > 24 * 365) {
+            throw invalid(`${itemId}: durationHours 必须在 1 到 8760 小时之间。`);
+          }
+          expiresAt = now + Math.round(hrs * 3600 * 1000);
+        }
+        if (expiresAt !== null && (!Number.isFinite(expiresAt) || expiresAt <= now)) {
+          throw invalid(`${itemId}: NAS 授权过期时间必须晚于当前时间。`);
+        }
+
+        let subjectId = 0;
+        let subjectLabel = '全公司成员';
+        if (subjectType !== 'company') {
+          const expectedOut: RefOutputKey =
+            subjectType === 'user' ? 'userId' : subjectType === 'department' ? 'departmentId' : 'agentId';
+          const s = this.validateIdOrRef(raw.subjectId, expectedOut, 'subjectId', seenIds);
+          trackDep(s.dependsOnConfirm);
+          if (typeof s.value !== 'number') {
+            throw invalid(`${itemId}: NAS 授权主体暂不支持未落库的前序 $ref，请先确认主体存在。`);
+          }
+          subjectId = s.value;
+          if (subjectType === 'user') {
+            const u = this.policy.getUser(subjectId);
+            if (!u) throw notFound(`${itemId}: 目标员工不存在。`);
+            if (owner.role === 'sysadmin' && (u.id === owner.id || u.role === 'sysadmin')) {
+              throw forbidden(`${itemId}: 管理员不可给自己或其他管理员申请 NAS 业务内容权限。`);
+            }
+            subjectLabel = `员工「${u.display_name}」(${u.username})`;
+          } else if (subjectType === 'department') {
+            const d = this.policy.getDepartment(subjectId);
+            if (!d) throw notFound(`${itemId}: 目标部门不存在。`);
+            subjectLabel = `部门「${d.name}」`;
+          } else if (subjectType === 'agent') {
+            const ag = this.policy.getAgent(subjectId);
+            if (!ag) throw notFound(`${itemId}: 目标 Agent 不存在。`);
+            if (ag.is_brain === 1) {
+              highRisk = true;
+              approverRole = 'boss';
+            }
+            const agOwner = this.policy.getUser(ag.user_id);
+            if (owner.role === 'sysadmin' && agOwner && (agOwner.id === owner.id || agOwner.role === 'sysadmin')) {
+              throw forbidden(`${itemId}: 管理员不可给本人或其他管理员名下 Agent 申请 NAS 权限。`);
+            }
+            subjectLabel = `Agent「${ag.name}」${ag.is_brain ? '（总大脑）' : ''}`;
+          }
+        }
+
+        if (!canManage) {
+          // 跨部门非管理申请人：仅允许替自己、自己的 Agent 或本人担任活跃负责人的部门申请，并强制由老板审批
+          let selfScoped = false;
+          if (subjectType === 'user' && subjectId === owner.id) selfScoped = true;
+          if (subjectType === 'agent') {
+            const ag = this.policy.getAgent(subjectId);
+            if (ag && ag.user_id === owner.id) selfScoped = true;
+          }
+          if (subjectType === 'department' && this.policy.listActiveHeadDepartmentIds(owner.id).includes(subjectId)) {
+            selfScoped = true;
+          }
+          if (!selfScoped) {
+            throw forbidden(`${itemId}: 跨部门申请 NAS 权限时，仅允许为本人、本人名下 Agent 或本人负责的部门提交申请。`);
+          }
+          approverRole = 'boss';
+        }
+
+        if (space.is_sensitive === 1) {
+          if (owner.role !== 'boss') throw notFound(`${itemId}: 目标 NAS 空间不存在或不可申请。`);
+          if (subjectType !== 'user' && subjectType !== 'agent') {
+            throw forbidden(`${itemId}: 敏感 NAS 空间禁止按部门或全公司批量授权。`);
+          }
+          highRisk = true;
+          approverRole = 'boss';
+        }
+        if (accessLevel === 'rw') highRisk = true;
+
+        const reason = String(raw.reason ?? '').trim().slice(0, 240);
+        params.spaceId = space.id;
+        params.subjectType = subjectType;
+        params.subjectId = subjectId;
+        params.accessLevel = accessLevel;
+        params.expiresAt = expiresAt;
+        params.reason = reason;
+        expectedVersions.push({ table: 'nas_spaces', id: space.id, version: space.version });
+        tier = 'confirm';
+        const expText = expiresAt ? `，有效期至 ${new Date(expiresAt).toLocaleString('zh-CN')}` : '，长期有效';
+        serverSummary = `授予${subjectLabel}访问 NAS 空间「${space.name}」(${space.slug})（权限：${accessLevel === 'rw' ? '读写 rw' : '只读 ro'}${expText}${reason ? `；事由：${reason}` : ''}）`;
+        break;
+      }
+      case 'revoke_nas_access': {
+        if (!this.nas || !this.nas.isEnabled()) {
+          throw forbidden(`${itemId}: NAS 文件权限网关尚未启用。`);
+        }
+        const grantId = Number(raw.grantId);
+        if (!Number.isInteger(grantId) || grantId <= 0) throw invalid(`${itemId}: 无效的 NAS 授权记录 grantId。`);
+        const gRow = this.db
+          .prepare('SELECT id, space_id, subject_type, subject_id, access_level FROM nas_access_grants WHERE id = ?')
+          .get(grantId) as
+          | { id: number; space_id: number; subject_type: string; subject_id: number; access_level: string }
+          | undefined;
+        if (!gRow) throw notFound(`${itemId}: NAS 授权记录 #${grantId} 不存在。`);
+        const space = this.nas.getSpace(gRow.space_id);
+        if (!space) throw notFound(`${itemId}: 所属 NAS 空间不存在。`);
+        if (!this.nas.canUserManageSpace(owner, space)) {
+          if (space.is_sensitive === 1) throw notFound(`${itemId}: NAS 授权记录不存在或无权操作。`);
+          throw forbidden(`${itemId}: 当前所属员工无权撤销该 NAS 空间的授权记录。`);
+        }
+        if (space.is_sensitive === 1) approverRole = 'boss';
+        params.grantId = grantId;
+        expectedVersions.push({ table: 'nas_spaces', id: space.id, version: space.version });
+        tier = forceBossConfirm ? 'confirm' : 'direct';
+        serverSummary = `撤销 NAS 空间「${space.name}」(${space.slug}) 的授权记录 #${grantId}（${gRow.subject_type} #${gRow.subject_id} · ${gRow.access_level}）`;
+        break;
+      }
     }
 
     return {
@@ -2247,6 +2444,29 @@ export class ChangeSetService {
         const agentId = this.resolveId(p.agentId, resolvedOutputs);
         this.agents.enableAgent(execUser, agentId, agentActor, ctx);
         return { outputIds: { agentId } };
+      }
+      case 'grant_nas_access': {
+        if (!this.nas) throw forbidden('NAS 文件权限网关未初始化。');
+        const g = this.nas.grantAccess(
+          execUser,
+          {
+            spaceId: Number(p.spaceId),
+            subjectType: p.subjectType as NasGrantSubjectType,
+            subjectId: Number(p.subjectId),
+            accessLevel: p.accessLevel as NasAccessLevel,
+            expiresAt: (p.expiresAt as number | null) ?? null,
+            reason: String(p.reason ?? ''),
+          },
+          ctx,
+          { skipEmit: true },
+        );
+        return { outputIds: { grantId: g.id } };
+      }
+      case 'revoke_nas_access': {
+        if (!this.nas) throw forbidden('NAS 文件权限网关未初始化。');
+        const grantId = Number(p.grantId);
+        this.nas.revokeGrant(execUser, grantId, ctx, { skipEmit: true });
+        return { outputIds: { grantId } };
       }
     }
   }

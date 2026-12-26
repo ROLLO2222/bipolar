@@ -17,6 +17,15 @@ services:
       PUBLIC_URL: ${PUBLIC_URL:?生产环境必须配置 https:// 开头的 PUBLIC_URL}
       BRAND_NAME: ${BRAND_NAME:-Bipolar OA}
       BRAND_SUBTITLE: ${BRAND_SUBTITLE:-智能协同办公平台}
+      # 启用 NAS 文件权限网关时在 .env 中设置 NAS_ALLOWED_ROOTS=/nas 并取消下方 /nas 挂载注释
+      NAS_ALLOWED_ROOTS: ${NAS_ALLOWED_ROOTS:-}
+      NAS_MAX_UPLOAD_MB: ${NAS_MAX_UPLOAD_MB:-100}
     volumes:
       - ./data:/data
       - ./downloads:/downloads:ro
+      # 若宿主机已通过 SMB3/NFS 挂载群晖 NAS（例如 /mnt/synology），取消下方注释（Linux 必须使用 rslave 防脱挂）：
+      # - type: bind
+      #   source: /mnt/synology
+      #   target: /nas
+      #   bind:
+      #     propagation: rslave

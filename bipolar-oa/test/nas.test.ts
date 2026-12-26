@@ -1,0 +1,738 @@
+/**
+ * NAS 文件权限网关核心安全、权限矩阵、文件操作、MCP 四工具与变更单闭环全量测试（Plan v2）。
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { loadConfig } from '../src/server/config.js';
+import {
+  CookieClient,
+  activateTestUser,
+  createTestEnv,
+  mcpCall,
+  startHttpTestServer,
+  type HttpTestServer,
+} from './helpers.js';
+
+describe('NAS 文件权限网关（安全隔离、四维权限、流式上传与 MCP 闭环）', () => {
+  let tmpRoot = '';
+  let nasRoot = '';
+  let outsideDir = '';
+  let srv: HttpTestServer | null = null;
+
+  beforeEach(() => {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'bipolar-nas-test-'));
+    nasRoot = path.join(tmpRoot, 'synology');
+    outsideDir = path.join(tmpRoot, 'outside-secret');
+    fs.mkdirSync(nasRoot, { recursive: true });
+    fs.mkdirSync(outsideDir, { recursive: true });
+    fs.writeFileSync(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET_OUTSIDE', 'utf8');
+  });
+
+  afterEach(async () => {
+    if (srv) {
+      await srv.close();
+      srv = null;
+    }
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  });
+
+  it('Fail-Closed 默认关闭：未配置 NAS_ALLOWED_ROOTS 时 MCP 不注册 nas_* 工具且不破坏原有工具数', async () => {
+    srv = await startHttpTestServer({ nasAllowedRoots: [] });
+    const { service, adminUser } = srv.env;
+    const bossBrain = service.agents.createAgent(adminUser, {
+      name: '总大脑',
+      dutySummary: '统筹',
+      isBrain: true,
+      allowDelegate: true,
+    });
+    const issued = service.agents.issueToken(adminUser, bossBrain.id, { label: 'test-brain' });
+
+    const toolsRes = await mcpCall(srv.baseUrl, issued.token, 'tools/list', {});
+    const names = ((toolsRes.result as { tools?: { name: string }[] })?.tools ?? []).map((t) => t.name);
+    expect(names.length).toBe(12);
+    expect(names.some((n) => n.startsWith('nas_'))).toBe(false);
+
+    // 尝试登记挂载卷被拒绝
+    await expect(
+      service.nas.createMount(adminUser, { name: '测试卷', rootPath: nasRoot, protocol: 'local' }),
+    ).rejects.toThrow(/NAS_ALLOWED_ROOTS/);
+  });
+
+  it('挂载白名单双向排斥、严禁空间父子重叠、SMB 哨兵防脱挂与路径穿越/软链拦截', async () => {
+    const env = createTestEnv({ nasAllowedRoots: [nasRoot, '/'] });
+    try {
+      const { service, adminUser } = env;
+
+      // 1. 即使把 / 误配进白名单，双向排斥依然拦截 / 与系统目录/项目目录/DATA_DIR
+      await expect(
+        service.nas.createMount(adminUser, { name: '非法根', rootPath: '/', protocol: 'local' }),
+      ).rejects.toThrow(/系统目录|重叠/);
+      await expect(
+        service.nas.createMount(adminUser, { name: '越出白名单', rootPath: outsideDir, protocol: 'local' }),
+      ).rejects.toThrow(/白名单/);
+
+      // 2. 合法 SMB 挂载自动写入哨兵文件
+      const mount = await service.nas.createMount(adminUser, {
+        name: '群晖主卷',
+        rootPath: nasRoot,
+        protocol: 'smb',
+        nasHost: '192.168.110.49',
+        shareName: 'company_nas',
+      });
+      expect(mount.online).toBe(true);
+      expect(fs.existsSync(path.join(nasRoot, '.bipolar-nas-mount.json'))).toBe(true);
+
+      // 3. 动态新建部门目录空间 + 严禁父子重叠（P0-1）
+      const designDept = service.org.createDepartment(adminUser, { name: '设计部' });
+      const spDesign = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'design',
+        name: '设计部资料',
+        relativePath: 'design',
+        spaceType: 'department',
+        departmentId: designDept.id,
+        defaultAccess: 'rw',
+      });
+      expect(fs.existsSync(path.join(nasRoot, 'design'))).toBe(true);
+
+      // 禁止建父目录 '' 或子目录 'design/vip'
+      await expect(
+        service.nas.createSpace(adminUser, {
+          mountId: mount.id,
+          slug: 'root-all',
+          name: '整卷',
+          relativePath: '',
+          spaceType: 'company',
+        }),
+      ).rejects.toThrow(/重叠/);
+      await expect(
+        service.nas.createSpace(adminUser, {
+          mountId: mount.id,
+          slug: 'design-sub',
+          name: '设计子目录',
+          relativePath: 'design/vip',
+          spaceType: 'shared',
+        }),
+      ).rejects.toThrow(/重叠/);
+
+      // 4. 软链、元数据目录、路径穿越与跨平台非法名拦截
+      fs.symlinkSync(path.join(outsideDir, 'secret.txt'), path.join(nasRoot, 'design', 'escape-link.txt'));
+      fs.mkdirSync(path.join(nasRoot, 'design', '@eaDir'), { recursive: true });
+      fs.writeFileSync(path.join(nasRoot, 'design', 'spec.md'), '# 羽绒服版型说明\n充绒量 180g', 'utf8');
+
+      // listFiles 自动跳过软链和 @eaDir，绝不崩溃
+      const listed = await service.nas.listFiles({ kind: 'user', user: adminUser }, spDesign.id, '');
+      expect(listed.entries.map((e) => e.name)).toEqual(['spec.md']);
+
+      // 读取软链与 .. 穿越均被拒绝
+      await expect(
+        service.nas.readTextFile({ kind: 'user', user: adminUser }, spDesign.id, 'escape-link.txt'),
+      ).rejects.toThrow(/符号链接/);
+      await expect(
+        service.nas.readTextFile({ kind: 'user', user: adminUser }, spDesign.id, '../outside-secret/secret.txt'),
+      ).rejects.toThrow(/\.\./);
+      await expect(
+        service.nas.createDirectory(adminUser, spDesign.id, '', 'CON'),
+      ).rejects.toThrow(/保留设备名/);
+      await expect(
+        service.nas.createDirectory(adminUser, spDesign.id, '', '@eaDir'),
+      ).rejects.toThrow(/系统元数据/);
+
+      // 5. 模拟 SMB 脱挂（哨兵文件丢失）-> 立刻判为 offline 并阻断数据面操作
+      fs.unlinkSync(path.join(nasRoot, '.bipolar-nas-mount.json'));
+      const mountsAfter = await service.nas.listMounts(adminUser);
+      expect(mountsAfter[0].online).toBe(false);
+      await expect(
+        service.nas.listFiles({ kind: 'user', user: adminUser }, spDesign.id, ''),
+      ).rejects.toThrow(/离线/);
+    } finally {
+      env.close();
+    }
+  });
+
+  it('四维权限矩阵：sysadmin 分权与密码保护、兼岗 Agent 严格求交、敏感双授权、部门停用、过期重授与 G9 急停', async () => {
+    const env = createTestEnv({ nasAllowedRoots: [nasRoot] });
+    try {
+      const { service, adminUser, clock } = env;
+      const mount = await service.nas.createMount(adminUser, {
+        name: '主卷',
+        rootPath: nasRoot,
+        protocol: 'local',
+      });
+
+      const designDept = service.org.createDepartment(adminUser, { name: '设计部' });
+      const devDept = service.org.createDepartment(adminUser, { name: '开发部' });
+
+      const spDesign = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'design',
+        name: '设计部目录',
+        relativePath: 'design',
+        spaceType: 'department',
+        departmentId: designDept.id,
+        defaultAccess: 'rw',
+      });
+      const spDev = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'dev',
+        name: '开发部目录',
+        relativePath: 'dev',
+        spaceType: 'department',
+        departmentId: devDept.id,
+        defaultAccess: 'rw',
+      });
+      const spCompany = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'company',
+        name: '全公司制度',
+        relativePath: 'company',
+        spaceType: 'company',
+        defaultAccess: 'ro',
+      });
+      const spSecret = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'cost-secret',
+        name: '核心成本底价',
+        relativePath: 'cost-secret',
+        spaceType: 'shared',
+        defaultAccess: 'ro',
+        isSensitive: true,
+      });
+
+      // 创建管理员、兼岗员工（同时任职设计部与开发部）、单岗开发员
+      const sysadminCreated = await service.org.createUser(adminUser, {
+        username: 'sys_it',
+        displayName: 'IT管理员',
+        role: 'sysadmin',
+      });
+      const sysadmin = activateTestUser(env, sysadminCreated.user.id);
+
+      const dualCreated = await service.org.createUser(adminUser, {
+        username: 'dual_user',
+        displayName: '兼岗设计师',
+        role: 'employee',
+      });
+      const dualUser = activateTestUser(env, dualCreated.user.id);
+      const memDesign = service.org.assignMembership(adminUser, {
+        userId: dualUser.id,
+        departmentId: designDept.id,
+        positionTitle: '主设计',
+      });
+      const memDev = service.org.assignMembership(adminUser, {
+        userId: dualUser.id,
+        departmentId: devDept.id,
+        positionTitle: '兼职前端',
+      });
+
+      const devCreated = await service.org.createUser(adminUser, {
+        username: 'dev_only',
+        displayName: '开发员小王',
+        role: 'employee',
+      });
+      const devUser = activateTestUser(env, devCreated.user.id);
+      const memDevOnly = service.org.assignMembership(adminUser, {
+        userId: devUser.id,
+        departmentId: devDept.id,
+        positionTitle: '后端工程师',
+      });
+
+      // 绑定岗位 Agent
+      const designAgent = service.agents.createAgent(dualUser, {
+        membershipId: memDesign.id,
+        name: '设计助手',
+        dutySummary: '服装设计',
+      });
+      const designTok = service.agents.issueToken(dualUser, designAgent.id, { label: 'design-cli' });
+      const designActor = service.agents.authenticateBearerToken(designTok.token).actor!;
+
+      const devAgent = service.agents.createAgent(devUser, {
+        membershipId: memDevOnly.id,
+        name: '开发助手',
+        dutySummary: '后端开发',
+      });
+      const devTok = service.agents.issueToken(devUser, devAgent.id, { label: 'dev-cli' });
+      const devActor = service.agents.authenticateBearerToken(devTok.token).actor!;
+
+      const bossBrain = service.agents.createAgent(adminUser, {
+        name: '总大脑',
+        dutySummary: '统筹全局',
+        isBrain: true,
+        allowDelegate: true,
+      });
+      const brainTok = service.agents.issueToken(adminUser, bossBrain.id, { label: 'brain-cli' });
+      const brainActor = service.agents.authenticateBearerToken(brainTok.token).actor!;
+
+      // 1. P0-2：sysadmin 不可自动读取全公司/部门/敏感空间，也不可自授，也不可建/改敏感空间，也不可在 browseMountDirectories 看到敏感目录
+      expect(service.nas.evaluateUserNasAccess(sysadmin, service.nas.getSpace(spCompany.id)!).allowed).toBe(false);
+      expect(service.nas.evaluateUserNasAccess(sysadmin, service.nas.getSpace(spDesign.id)!).allowed).toBe(false);
+      expect(service.nas.evaluateUserNasAccess(sysadmin, service.nas.getSpace(spSecret.id)!).allowed).toBe(false);
+      expect(() =>
+        service.nas.grantAccess(sysadmin, {
+          spaceId: spDesign.id,
+          subjectType: 'user',
+          subjectId: sysadmin.id,
+          accessLevel: 'rw',
+        }),
+      ).toThrow(/系统管理员不可给自己/);
+      await expect(
+        service.nas.createSpace(sysadmin, {
+          mountId: mount.id,
+          slug: 'sys-secret',
+          name: '非法敏感',
+          relativePath: 'sys-secret',
+          spaceType: 'shared',
+          isSensitive: true,
+        }),
+      ).rejects.toThrow(/老板/);
+      const browsedBySysadmin = await service.nas.browseMountDirectories(sysadmin, mount.id, '');
+      expect(browsedBySysadmin.dirs.map((d) => d.name)).not.toContain('cost-secret');
+      await expect(service.nas.browseMountDirectories(sysadmin, mount.id, 'cost-secret')).rejects.toThrow(/无权浏览/);
+
+      // 2. P0-3：兼岗员工本人可进设计部和开发部，但其绑定在设计部的 Agent 绝不能访问开发部空间！
+      expect(service.nas.evaluateUserNasAccess(dualUser, service.nas.getSpace(spDev.id)!).allowed).toBe(true);
+      expect(service.nas.evaluateAgentNasAccess(designActor, service.nas.getSpace(spDesign.id)!).allowed).toBe(true);
+      expect(service.nas.evaluateAgentNasAccess(designActor, service.nas.getSpace(spDev.id)!).allowed).toBe(false);
+      expect(memDev.id).toBeGreaterThan(0);
+
+      // 3. 敏感空间双授权 + sysadmin 重置敏感成员密码保护（P0-2）
+      service.nas.grantAccess(adminUser, {
+        spaceId: spSecret.id,
+        subjectType: 'user',
+        subjectId: devUser.id,
+        accessLevel: 'ro',
+      });
+      // devUser 本人可读敏感空间，但 sysadmin 被禁止重置 devUser 密码！
+      expect(service.nas.evaluateUserNasAccess(devUser, service.nas.getSpace(spSecret.id)!).allowed).toBe(true);
+      expect(service.policy.canResetPassword(sysadmin, devUser).allowed).toBe(false);
+      // 但 devAgent 尚未获得老板的 agent 级授权，不能访问敏感空间
+      expect(service.nas.evaluateAgentNasAccess(devActor, service.nas.getSpace(spSecret.id)!).allowed).toBe(false);
+      // 老板补充授权 devAgent 后，双授权生效
+      service.nas.grantAccess(adminUser, {
+        spaceId: spSecret.id,
+        subjectType: 'agent',
+        subjectId: devAgent.id,
+        accessLevel: 'ro',
+      });
+      expect(service.nas.evaluateAgentNasAccess(devActor, service.nas.getSpace(spSecret.id)!).allowed).toBe(true);
+      // 总大脑在非敏感空间默认 ro，在敏感空间未授权时不可访问
+      expect(service.nas.evaluateAgentNasAccess(brainActor, service.nas.getSpace(spDesign.id)!).level).toBe('ro');
+      expect(
+        service.nas.evaluateAgentNasAccess(brainActor, service.nas.getSpace(spDesign.id)!, { requireWrite: true }).allowed,
+      ).toBe(false);
+      expect(service.nas.evaluateAgentNasAccess(brainActor, service.nas.getSpace(spSecret.id)!).allowed).toBe(false);
+
+      // 4. 跨部门临时授权、到期失效与重授无 UNIQUE 冲突（P1-2）
+      const expTs = clock.now() + 3600_000;
+      service.nas.grantAccess(adminUser, {
+        spaceId: spDesign.id,
+        subjectType: 'department',
+        subjectId: devDept.id,
+        accessLevel: 'ro',
+        expiresAt: expTs,
+        reason: '联调临时查看设计稿',
+      });
+      expect(service.nas.evaluateAgentNasAccess(devActor, service.nas.getSpace(spDesign.id)!).level).toBe('ro');
+      clock.advance(3600_001);
+      expect(service.nas.evaluateAgentNasAccess(devActor, service.nas.getSpace(spDesign.id)!).allowed).toBe(false);
+      // 过期后重新授权同一主体不触发 UNIQUE 冲突
+      const reGrant = service.nas.grantAccess(adminUser, {
+        spaceId: spDesign.id,
+        subjectType: 'department',
+        subjectId: devDept.id,
+        accessLevel: 'ro',
+        expiresAt: clock.now() + 7200_000,
+      });
+      expect(reGrant.id).toBeGreaterThan(0);
+
+      // 5. 拒绝名单拦截老板/总大脑加入，且对普通员工生效优先级最高
+      expect(() =>
+        service.nas.createDeny(adminUser, { spaceId: spDesign.id, subjectType: 'user', subjectId: adminUser.id }),
+      ).toThrow(/禁止将老板/);
+      expect(() =>
+        service.nas.createDeny(adminUser, { spaceId: spDesign.id, subjectType: 'agent', subjectId: bossBrain.id }),
+      ).toThrow(/禁止将总大脑/);
+      service.nas.createDeny(adminUser, { spaceId: spDesign.id, subjectType: 'user', subjectId: devUser.id, reason: '风控隔离' });
+      expect(service.nas.evaluateUserNasAccess(devUser, service.nas.getSpace(spDesign.id)!).allowed).toBe(false);
+      expect(service.nas.evaluateAgentNasAccess(devActor, service.nas.getSpace(spDesign.id)!).allowed).toBe(false);
+
+      // 6. G9 全局暂停阻断 Agent 写入，解除后恢复 + 禁止覆写二进制文件（P1-4）
+      service.chat.setGlobalPause(adminUser, true, '演练暂停');
+      await expect(
+        service.nas.writeTextFile({ kind: 'mcp', actor: designActor }, 'design', 'plan.md', 'hello'),
+      ).rejects.toThrow(/全局暂停/);
+      service.chat.setGlobalPause(adminUser, false);
+      await service.nas.writeTextFile({ kind: 'mcp', actor: designActor }, 'design', 'plan.md', 'hello');
+      fs.writeFileSync(path.join(nasRoot, 'design', 'photo.png'), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01]));
+      await expect(
+        service.nas.writeTextFile({ kind: 'mcp', actor: designActor }, 'design', 'photo.png', 'hack'),
+      ).rejects.toThrow(/二进制/);
+
+      // 7. 部门分支停用：该部门 Agent 立即全入口封禁，人类保留 ro 查看（B4）
+      service.org.disableDepartment(adminUser, designDept.id);
+      expect(service.nas.evaluateAgentNasAccess(designActor, service.nas.getSpace(spDesign.id)!).allowed).toBe(false);
+      expect(service.nas.evaluateUserNasAccess(dualUser, service.nas.getSpace(spDesign.id)!).level).toBe('ro');
+
+      // 8. P0-4 审计隔离：敏感空间操作日志对无权 sysadmin 不可见，且 nas.file.* 也不暴露给 sysadmin
+      await service.nas.writeTextFile({ kind: 'user', user: adminUser }, spSecret.id, 'price.txt', '199元');
+      const bossAudit = service.audit.list(adminUser.id, service.policy, { limit: 100 });
+      expect(bossAudit.items.some((i) => i.action === 'nas.file.write' && i.detail.includes('核心成本底价'))).toBe(true);
+      const sysAudit = service.audit.list(sysadmin.id, service.policy, { limit: 100 });
+      expect(sysAudit.items.some((i) => i.action.startsWith('nas.file.'))).toBe(false);
+      expect(sysAudit.items.some((i) => i.detail.includes('核心成本底价'))).toBe(false);
+    } finally {
+      env.close();
+    }
+  });
+
+  it('HTTP 接口与 MCP 闭环：流式上传 413 限额、SVG XSS 仅文本预览、PNG 光栅内联 CSP、跨部门变更单审批与防枚举', async () => {
+    srv = await startHttpTestServer({ nasAllowedRoots: [nasRoot], nasMaxUploadBytes: 1024 });
+    const { service, adminUser } = srv.env;
+
+    const designDept = service.org.createDepartment(adminUser, { name: '设计部' });
+    const devDept = service.org.createDepartment(adminUser, { name: '开发部' });
+
+    const devCreated = await service.org.createUser(adminUser, {
+      username: 'zhang_dev',
+      displayName: '张开发',
+      role: 'employee',
+    });
+    const devUser = activateTestUser(srv.env, devCreated.user.id, 'DevPass#2026');
+    const devMem = service.org.assignMembership(adminUser, {
+      userId: devUser.id,
+      departmentId: devDept.id,
+      positionTitle: '开发负责人',
+      isDeptHead: true,
+    });
+    const devAgent = service.agents.createAgent(devUser, {
+      membershipId: devMem.id,
+      name: '开发助手',
+      dutySummary: '负责系统研发',
+    });
+    service.agents.updateAgent(devUser, devAgent.id, { allowDelegate: true });
+    const devToken = service.agents.issueToken(devUser, devAgent.id, { label: 'dev-mcp' });
+
+    const bossClient = new CookieClient(srv.baseUrl);
+    await bossClient.login('admin', 'AdminPass#2026');
+
+    // 老板通过 HTTP API 登记挂载卷 + 创建设计部空间和敏感空间
+    const mRes = await bossClient.req<{ mount: { id: number } }>('POST', '/api/nas/mounts', {
+      name: '群晖测试卷',
+      rootPath: nasRoot,
+      protocol: 'local',
+    });
+    expect(mRes.status).toBe(201);
+    const mountId = mRes.data.mount.id;
+
+    const sDesignRes = await bossClient.req<{ space: { id: number; slug: string } }>('POST', '/api/nas/spaces', {
+      mountId,
+      slug: 'design',
+      name: '设计部图库',
+      relativePath: 'design',
+      spaceType: 'department',
+      departmentId: designDept.id,
+      defaultAccess: 'rw',
+    });
+    expect(sDesignRes.status).toBe(201);
+    const designSpaceId = sDesignRes.data.space.id;
+
+    const sSecretRes = await bossClient.req<{ space: { id: number } }>('POST', '/api/nas/spaces', {
+      mountId,
+      slug: 'vip-pricing',
+      name: '财务底价',
+      relativePath: 'vip-pricing',
+      spaceType: 'shared',
+      defaultAccess: 'ro',
+      isSensitive: true,
+    });
+    expect(sSecretRes.status).toBe(201);
+
+    // 1. 流式上传：合法文本/PNG/SVG 成功，超 1024B 返回 413 且无残留 .part 文件
+    const uploadRaw = async (name: string, body: Buffer | string) =>
+      fetch(`${srv!.baseUrl}/api/nas/spaces/${designSpaceId}/upload?dir=&name=${encodeURIComponent(name)}`, {
+        method: 'POST',
+        headers: {
+          Cookie: bossClient.cookie,
+          Origin: srv!.baseUrl,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: typeof body === 'string' ? body : new Uint8Array(body),
+      });
+
+    const upSvg = await uploadRaw('icon.svg', '<svg><script>alert(1)</script></svg>');
+    expect(upSvg.status).toBe(201);
+    const upPng = await uploadRaw(
+      'sample.png',
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d]),
+    );
+    expect(upPng.status).toBe(201);
+    const upTooBig = await uploadRaw('huge.bin', Buffer.alloc(2048, 0x41));
+    expect(upTooBig.status).toBe(413);
+    const leftoverParts = fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-'));
+    expect(leftoverParts.length).toBe(0);
+
+    // 2. P0-6 预览安全：SVG 必须走 JSON 文本预览而非 image/svg+xml；PNG 才走 inline + 严格 CSP
+    const prevSvg = await fetch(`${srv.baseUrl}/api/nas/spaces/${designSpaceId}/preview?path=icon.svg`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(prevSvg.status).toBe(200);
+    expect(prevSvg.headers.get('content-type')).toContain('application/json');
+    const svgJson = (await prevSvg.json()) as { mode: string; preview: { content: string } };
+    expect(svgJson.mode).toBe('text');
+    expect(svgJson.preview.content).toContain('<svg>');
+
+    const prevPng = await fetch(`${srv.baseUrl}/api/nas/spaces/${designSpaceId}/preview?path=sample.png`, {
+      headers: { Cookie: bossClient.cookie },
+    });
+    expect(prevPng.status).toBe(200);
+    expect(prevPng.headers.get('content-type')).toBe('image/png');
+    expect(prevPng.headers.get('content-security-policy')).toContain("default-src 'none'");
+    expect(prevPng.headers.get('x-content-type-options')).toBe('nosniff');
+
+    // 3. 启用 NAS 后，开发助手 MCP 暴露 4 个 nas_* 工具（9 基础 + 3 代办 + 4 NAS = 16）
+    const devToolsRes = await mcpCall(srv.baseUrl, devToken.token, 'tools/list', {});
+    const devToolNames = ((devToolsRes.result as { tools?: { name: string }[] })?.tools ?? []).map((t) => t.name);
+    expect(devToolNames).toContain('nas_list_spaces');
+    expect(devToolNames).toContain('nas_list_files');
+    expect(devToolNames).toContain('nas_read_file');
+    expect(devToolNames).toContain('nas_write_file');
+
+    // 未获跨部门授权前，开发助手无法读取设计部空间
+    const deniedRead = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'nas_list_files',
+      arguments: { space: 'design' },
+    });
+    expect(deniedRead.isError).toBe(true);
+
+    // 4. P0-4 防枚举：开发助手申请不存在空间与申请敏感空间均返回同形 notFound 错误
+    const enumNonExist = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'submit_change_set',
+      arguments: {
+        title: '试探不存在空间',
+        items: [
+          {
+            itemId: 'g1',
+            op: 'grant_nas_access',
+            params: { space: 'not-exist-xyz', subjectType: 'department', subjectId: devDept.id, accessLevel: 'ro' },
+          },
+        ],
+      },
+    });
+    const enumSecret = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'submit_change_set',
+      arguments: {
+        title: '试探敏感空间',
+        items: [
+          {
+            itemId: 'g1',
+            op: 'grant_nas_access',
+            params: { space: 'vip-pricing', subjectType: 'department', subjectId: devDept.id, accessLevel: 'ro' },
+          },
+        ],
+      },
+    });
+    expect(enumNonExist.isError).toBe(true);
+    expect(enumSecret.isError).toBe(true);
+    expect(enumNonExist.text).toBe(enumSecret.text);
+
+    // 5. 开发助手通过变更单提交跨部门临时只读申请 -> 老板批准 -> 开发助手立即读取设计部文件成功
+    const reqGrant = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'submit_change_set',
+      arguments: {
+        title: '申请开发部临时读取设计部图库',
+        items: [
+          {
+            itemId: 'nas1',
+            op: 'grant_nas_access',
+            params: {
+              space: 'design',
+              subjectType: 'department',
+              subjectId: devDept.id,
+              accessLevel: 'ro',
+              durationHours: 24,
+              reason: '对接羽绒服详情页切图',
+            },
+          },
+        ],
+      },
+    });
+    expect(reqGrant.isError).toBeFalsy();
+    const csList = await bossClient.req<{ changeSets: { id: number; status: string }[] }>('GET', '/api/change-sets?status=pending');
+    expect(csList.data.changeSets.length).toBe(1);
+    const approveRes = await bossClient.req('POST', `/api/change-sets/${csList.data.changeSets[0].id}/approve`, {});
+    expect(approveRes.status).toBe(200);
+
+    // 批准后开发助手可立即列出并读取设计部文本文件，但尝试写入仍被 ro 拦截
+    const okList = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'nas_list_files',
+      arguments: { space: 'design' },
+    });
+    expect(okList.isError).toBeFalsy();
+    expect(okList.text).toContain('icon.svg');
+
+    const deniedWrite = await mcpCall(srv.baseUrl, devToken.token, 'tools/call', {
+      name: 'nas_write_file',
+      arguments: { space: 'design', path: 'note.md', content: 'try write' },
+    });
+    expect(deniedWrite.isError).toBe(true);
+
+    // 6. P2-1 & P1-3：/api/me/permissions 返回生效 NAS 权限，且 /api/nas/status 不向普通员工暴露宿主机绝对路径
+    const devClient = new CookieClient(srv.baseUrl);
+    await devClient.login('zhang_dev', 'DevPass#2026');
+    const mePerm = await devClient.req<{ nasPermissions: { slug: string; accessLevel: string }[] }>('GET', '/api/me/permissions');
+    expect(mePerm.status).toBe(200);
+    expect(mePerm.data.nasPermissions.some((p) => p.slug === 'design' && p.accessLevel === 'ro')).toBe(true);
+
+    const empStatus = await devClient.req<{ enabled: boolean; allowedRoots: string[] }>('GET', '/api/nas/status');
+    expect(empStatus.status).toBe(200);
+    expect(empStatus.data.enabled).toBe(true);
+    expect(empStatus.data.allowedRoots).toEqual([]);
+    const bossStatus = await bossClient.req<{ allowedRoots: string[] }>('GET', '/api/nas/status');
+    expect(bossStatus.data.allowedRoots.length).toBe(1);
+
+    // 7. P1-2：误用 application/json 请求上传端点被明确拒绝 400 而非静默写 0 字节
+    const jsonUpload = await bossClient.req('POST', `/api/nas/spaces/${designSpaceId}/upload?dir=&name=bad.txt`, { a: 1 });
+    expect(jsonUpload.status).toBe(400);
+  });
+
+  it('R1 安全复审回归：大小写变体绕过拦截、跨挂载卷子目录重叠拦截、归档敏感空间保护、升敏感清旧授权与环境变量解析', async () => {
+    // P1-1：校验 NAS_MAX_UPLOAD_MB / KB 环境变量正常生效
+    const cfg = loadConfig({
+      ADMIN_PASSWORD: 'AdminPass#2026',
+      NAS_ALLOWED_ROOTS: nasRoot,
+      NAS_MAX_UPLOAD_MB: '250',
+      NAS_MAX_AGENT_READ_KB: '512',
+      NAS_MAX_AGENT_WRITE_KB: '2048',
+    });
+    expect(cfg.nasMaxUploadBytes).toBe(250 * 1024 * 1024);
+    expect(cfg.nasMaxAgentReadBytes).toBe(512 * 1024);
+    expect(cfg.nasMaxAgentWriteBytes).toBe(2048 * 1024);
+
+    const env = createTestEnv({ nasAllowedRoots: [nasRoot] });
+    try {
+      const { service, adminUser, clock } = env;
+      const mount = await service.nas.createMount(adminUser, {
+        name: '主卷',
+        rootPath: nasRoot,
+        protocol: 'local',
+      });
+      const sysCreated = await service.org.createUser(adminUser, {
+        username: 'sys_r1',
+        displayName: '管理员R1',
+        role: 'sysadmin',
+      });
+      const sysadmin = activateTestUser(env, sysCreated.user.id);
+      const deptA = service.org.createDepartment(adminUser, { name: '研发部' });
+      const spSecret = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'cost-secret',
+        name: '底价机密',
+        relativePath: 'cost-secret',
+        spaceType: 'shared',
+        isSensitive: true,
+      });
+
+      // P0-1：大小写变体路径既不能通过 browseMountDirectories 浏览，也不能创建重叠空间
+      await expect(service.nas.browseMountDirectories(sysadmin, mount.id, 'COST-SECRET')).rejects.toThrow(/无权浏览/);
+      await expect(
+        service.nas.createSpace(sysadmin, {
+          mountId: mount.id,
+          slug: 'cost-bypass',
+          name: '绕过尝试',
+          relativePath: 'Cost-Secret',
+          spaceType: 'company',
+        }),
+      ).rejects.toThrow(/重叠/);
+
+      // P0-2：禁止跨挂载卷登记子目录挂载卷击穿敏感目录
+      await expect(
+        service.nas.createMount(sysadmin, {
+          name: '子卷绕过',
+          rootPath: path.join(nasRoot, 'cost-secret'),
+          protocol: 'local',
+        }),
+      ).rejects.toThrow(/重叠/);
+
+      // P0-2：敏感空间归档后，sysadmin 依然既不能浏览也不能新建重叠父空间
+      await service.nas.updateSpace(adminUser, spSecret.id, { status: 'archived' });
+      const browsed = await service.nas.browseMountDirectories(sysadmin, mount.id, '');
+      expect(browsed.dirs.map((d) => d.name.toLowerCase())).not.toContain('cost-secret');
+      await expect(service.nas.browseMountDirectories(sysadmin, mount.id, 'cost-secret')).rejects.toThrow(/无权浏览/);
+      await expect(
+        service.nas.createSpace(sysadmin, {
+          mountId: mount.id,
+          slug: 'cover-all',
+          name: '整卷覆盖',
+          relativePath: '',
+          spaceType: 'company',
+        }),
+      ).rejects.toThrow(/重叠/);
+
+      // P1-3：updateSpace 非法枚举抛 400（而非 500 CHECK 崩溃）；普通空间升敏感自动撤销不合规旧授权
+      const spNormal = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'normal-docs',
+        name: '常规资料',
+        relativePath: 'normal-docs',
+        spaceType: 'shared',
+        defaultAccess: 'ro',
+      });
+      service.nas.grantAccess(sysadmin, {
+        spaceId: spNormal.id,
+        subjectType: 'department',
+        subjectId: deptA.id,
+        accessLevel: 'rw',
+      });
+      await expect(
+        service.nas.updateSpace(adminUser, spNormal.id, { spaceType: 'bad_type' as never }),
+      ).rejects.toThrow(/无效的 NAS 空间类型/);
+
+      await service.nas.updateSpace(adminUser, spNormal.id, { isSensitive: true });
+      const grantsAfter = service.nas.listGrants(adminUser, spNormal.id);
+      expect(grantsAfter.every((g) => g.revokedAt !== null)).toBe(true);
+
+      // P1-4：兼岗员工的设计部 Agent 获显式 Agent 授权访问开发部空间时，与主人权与过期时间严格求交
+      const empCreated = await service.org.createUser(adminUser, {
+        username: 'dual_r1',
+        displayName: '双岗R1',
+        role: 'employee',
+      });
+      const emp = activateTestUser(env, empCreated.user.id);
+      const deptB = service.org.createDepartment(adminUser, { name: '美术部' });
+      const mA = service.org.assignMembership(adminUser, { userId: emp.id, departmentId: deptA.id, positionTitle: '研发' });
+      const mB = service.org.assignMembership(adminUser, { userId: emp.id, departmentId: deptB.id, positionTitle: '美术' });
+      expect(mB.id).toBeGreaterThan(0);
+
+      const spArt = await service.nas.createSpace(adminUser, {
+        mountId: mount.id,
+        slug: 'art-assets',
+        name: '美术资源',
+        relativePath: 'art-assets',
+        spaceType: 'department',
+        departmentId: deptB.id,
+        defaultAccess: 'rw',
+      });
+      const agA = service.agents.createAgent(emp, { membershipId: mA.id, name: '研发助手' });
+      const tokA = service.agents.issueToken(emp, agA.id, { label: 'dev-a' });
+      const actorA = service.agents.authenticateBearerToken(tokA.token).actor!;
+      // 未显式授给 agA 时，严格禁止串门到美术部
+      expect(service.nas.evaluateAgentNasAccess(actorA, service.nas.getSpace(spArt.id)!).allowed).toBe(false);
+      // 显式授给 agA 只读临时权后，与主人权限求交放行且保留正确过期时间
+      const exp = clock.now() + 3600_000;
+      service.nas.grantAccess(adminUser, {
+        spaceId: spArt.id,
+        subjectType: 'agent',
+        subjectId: agA.id,
+        accessLevel: 'ro',
+        expiresAt: exp,
+      });
+      const dec = service.nas.evaluateAgentNasAccess(actorA, service.nas.getSpace(spArt.id)!);
+      expect(dec.allowed).toBe(true);
+      expect(dec.level).toBe('ro');
+      expect(dec.expiresAt).toBe(exp);
+    } finally {
+      env.close();
+    }
+  });
+});

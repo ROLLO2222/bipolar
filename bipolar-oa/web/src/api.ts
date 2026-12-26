@@ -31,6 +31,20 @@ import type {
   LimitsDto,
   MembershipDto,
   MyCodeDeckWorkspaceDto,
+  NasAccessDenyDto,
+  NasAccessGrantDto,
+  NasAccessLevel,
+  NasDenySubjectType,
+  NasDirListingDto,
+  NasEffectivePermissionDto,
+  NasGrantSubjectType,
+  NasMountBrowseDto,
+  NasMountDto,
+  NasProtocol,
+  NasSpaceDto,
+  NasSpaceType,
+  NasStatusDto,
+  NasTextPreviewDto,
   OverviewDto,
   ProjectAccessMode,
   ProjectDenyDto,
@@ -90,7 +104,12 @@ export const api = {
   logout: () => request<{ ok: boolean }>('POST', '/api/logout'),
   changePassword: (oldPassword: string, newPassword: string) =>
     request<{ user: UserDto }>('POST', '/api/me/password', { oldPassword, newPassword }),
-  myPermissions: () => request<{ user: UserDto; permissions: EffectiveProjectPermissionDto[] }>('GET', '/api/me/permissions'),
+  myPermissions: () =>
+    request<{
+      user: UserDto;
+      permissions: EffectiveProjectPermissionDto[];
+      nasPermissions?: NasEffectivePermissionDto[];
+    }>('GET', '/api/me/permissions'),
 
   // P03 / P04 / P05 / P06 / P07 + 流转看板
   overview: (includeArchived = false) =>
@@ -220,7 +239,11 @@ export const api = {
   resetUserPassword: (id: number) =>
     request<{ user: UserDto; initialPassword: string }>('POST', `/api/users/${id}/reset-password`),
   userPermissions: (id: number) =>
-    request<{ user: UserDto; permissions: EffectiveProjectPermissionDto[] }>('GET', `/api/users/${id}/permissions`),
+    request<{
+      user: UserDto;
+      permissions: EffectiveProjectPermissionDto[];
+      nasPermissions?: NasEffectivePermissionDto[];
+    }>('GET', `/api/users/${id}/permissions`),
 
   assignMembership: (body: { userId: number; departmentId: number; positionTitle: string; isDeptHead?: boolean }) =>
     request<{ membership: MembershipDto }>('POST', '/api/memberships', body),
@@ -357,6 +380,122 @@ export const api = {
   codeDeckRevokeDeptSharedDir: (id: number) => request<{ ok: true }>('DELETE', `/api/codedeck/dept-shared-dirs/${id}`),
   codeDeckFlushRevocations: () =>
     request<{ attempted: number; succeeded: number }>('POST', '/api/codedeck/revocations/flush'),
+
+  // NAS 文件权限网关（挂载卷 / 动态目录空间 / 授权与拒绝 / 文件浏览预览上传下载）
+  nasStatus: () => request<NasStatusDto>('GET', '/api/nas/status'),
+  nasListMounts: () => request<{ mounts: NasMountDto[] }>('GET', '/api/nas/mounts'),
+  nasCreateMount: (input: {
+    name: string;
+    rootPath: string;
+    protocol?: NasProtocol;
+    nasHost?: string;
+    shareName?: string;
+  }) => request<{ mount: NasMountDto }>('POST', '/api/nas/mounts', input),
+  nasUpdateMount: (
+    id: number,
+    patch: {
+      name?: string;
+      status?: 'active' | 'disabled';
+      nasHost?: string;
+      shareName?: string;
+    },
+  ) => request<{ mount: NasMountDto }>('PATCH', `/api/nas/mounts/${id}`, patch),
+  nasBrowseMount: (mountId: number, relPath = '') => {
+    const q = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+    return request<NasMountBrowseDto>('GET', `/api/nas/mounts/${mountId}/browse${q}`);
+  },
+  nasListSpaces: (mode: 'accessible' | 'manage' = 'accessible') =>
+    request<{ spaces: NasSpaceDto[] }>('GET', `/api/nas/spaces?mode=${mode}`),
+  nasCreateSpace: (input: {
+    mountId: number;
+    slug: string;
+    name: string;
+    relativePath: string;
+    spaceType: NasSpaceType;
+    departmentId?: number | null;
+    defaultAccess?: NasAccessLevel;
+    isSensitive?: boolean;
+    autoApproveRoByBrain?: boolean;
+    description?: string;
+    createDirIfMissing?: boolean;
+  }) => request<{ space: NasSpaceDto }>('POST', '/api/nas/spaces', input),
+  nasUpdateSpace: (
+    id: number,
+    patch: {
+      name?: string;
+      spaceType?: NasSpaceType;
+      departmentId?: number | null;
+      defaultAccess?: NasAccessLevel;
+      isSensitive?: boolean;
+      autoApproveRoByBrain?: boolean;
+      description?: string;
+      status?: 'active' | 'archived';
+    },
+  ) => request<{ space: NasSpaceDto }>('PATCH', `/api/nas/spaces/${id}`, patch),
+  nasListGrants: (spaceId: number) =>
+    request<{ grants: NasAccessGrantDto[] }>('GET', `/api/nas/spaces/${spaceId}/grants`),
+  nasCreateGrant: (
+    spaceId: number,
+    input: {
+      subjectType: NasGrantSubjectType;
+      subjectId: number;
+      accessLevel?: NasAccessLevel;
+      expiresAt?: number | null;
+      reason?: string;
+    },
+  ) => request<{ grant: NasAccessGrantDto }>('POST', `/api/nas/spaces/${spaceId}/grants`, input),
+  nasRevokeGrant: (grantId: number) => request<{ ok: true }>('POST', `/api/nas/grants/${grantId}/revoke`),
+  nasListDenies: (spaceId: number) =>
+    request<{ denies: NasAccessDenyDto[] }>('GET', `/api/nas/spaces/${spaceId}/denies`),
+  nasCreateDeny: (
+    spaceId: number,
+    input: {
+      subjectType: NasDenySubjectType;
+      subjectId: number;
+      reason?: string;
+    },
+  ) => request<{ deny: NasAccessDenyDto }>('POST', `/api/nas/spaces/${spaceId}/denies`, input),
+  nasLiftDeny: (denyId: number) => request<{ ok: true }>('POST', `/api/nas/denies/${denyId}/lift`),
+  nasListFiles: (spaceId: number, relPath = '') => {
+    const q = relPath ? `?path=${encodeURIComponent(relPath)}` : '';
+    return request<NasDirListingDto>('GET', `/api/nas/spaces/${spaceId}/files${q}`);
+  },
+  nasPreviewText: (spaceId: number, relPath: string) =>
+    request<
+      | { mode: 'text'; preview: NasTextPreviewDto }
+      | { mode: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
+    >('GET', `/api/nas/spaces/${spaceId}/preview?path=${encodeURIComponent(relPath)}`),
+  nasUploadFile: async (spaceId: number, dir: string, file: File): Promise<{ relativePath: string; sizeBytes: number }> => {
+    const url = `/api/nas/spaces/${spaceId}/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: file,
+    });
+    const text = await res.text();
+    let parsed: { error?: string; code?: string; advice?: string; relativePath?: string; sizeBytes?: number } | null =
+      null;
+    try {
+      parsed = text ? JSON.parse(text) : null;
+    } catch {
+      parsed = null;
+    }
+    if (!res.ok) {
+      const fallback =
+        res.status === 413
+          ? '文件体积超出服务端允许的单文件上传上限（413）。'
+          : `上传失败（HTTP ${res.status}）`;
+      throw new ApiError(res.status, parsed?.error || fallback, parsed?.code, parsed?.advice);
+    }
+    return parsed as { relativePath: string; sizeBytes: number };
+  },
+  nasMkdir: (spaceId: number, dir: string, name: string) =>
+    request<{ relativePath: string }>('POST', `/api/nas/spaces/${spaceId}/mkdir`, { dir, name }),
+  nasRename: (spaceId: number, path: string, newName: string) =>
+    request<{ relativePath: string }>('POST', `/api/nas/spaces/${spaceId}/rename`, { path, newName }),
+  nasDeleteEntry: (spaceId: number, path: string) =>
+    request<{ ok: true }>('DELETE', `/api/nas/spaces/${spaceId}/entry?path=${encodeURIComponent(path)}`),
 };
 
 export function subscribeStream(

@@ -13,6 +13,7 @@ import { AgentService } from './agents.js';
 import { ChatService } from './chat.js';
 import { ChangeSetService } from './changeset.js';
 import { CodeDeckService, type CodeDeckServiceOptions } from './codedeck.js';
+import { NasService } from './nas.js';
 import { AuthService } from '../http/auth.js';
 
 export class BipolarService {
@@ -22,6 +23,7 @@ export class BipolarService {
   readonly org: OrgService;
   readonly agents: AgentService;
   readonly chat: ChatService;
+  readonly nas: NasService;
   readonly changeset: ChangeSetService;
   readonly codedeck: CodeDeckService;
   readonly auth: AuthService;
@@ -35,12 +37,21 @@ export class BipolarService {
   ) {
     this.notifier = new Notifier();
     this.audit = new AuditService(db, clock, this.notifier);
-    this.policy = new PolicyEngine(db);
+    this.policy = new PolicyEngine(db, clock);
     this.org = new OrgService(db, clock, config, this.notifier, this.audit, this.policy, appVersion);
     this.agents = new AgentService(db, clock, this.notifier, this.audit, this.policy);
     this.chat = new ChatService(db, clock, this.notifier, this.audit, this.policy, this.agents, {
       waitMaxSeconds: config.waitMaxSeconds,
     });
+    this.nas = new NasService(
+      db,
+      clock,
+      config,
+      this.notifier,
+      this.audit,
+      this.policy,
+      () => this.chat.getGlobalState().paused,
+    );
     this.changeset = new ChangeSetService(
       db,
       clock,
@@ -50,6 +61,7 @@ export class BipolarService {
       this.org,
       this.agents,
       this.chat,
+      this.nas,
     );
     this.codedeck = new CodeDeckService(db, clock, config, this.notifier, this.audit, this.policy, {
       ...opts?.codeDeck,
