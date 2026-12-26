@@ -200,6 +200,14 @@ const state = {
   confirmAction: null,
   envTools: [],
   theme: 'light',
+  scanner: {
+    loading: false,
+    error: '',
+    data: { codex: [], claude: [] },
+    activeTool: 'codex',
+    selectedDir: '',
+    dirQuery: '',
+  },
 };
 
 const dom = {};
@@ -227,7 +235,10 @@ function cacheDom() {
     'fieldProjectSlug', 'fieldOaSessionName', 'fieldOaRole', 'fieldTool',
     'fieldAutoReply', 'fieldTimeoutSec', 'fieldCwd', 'btnPickDir',
     'fieldAgentSessionId', 'fieldEnabled',
-    'btnScanSessions', 'localSessionsList', 'bindFormError', 'btnCancelBindingModal', 'btnSaveBinding',
+    'btnScanSessions', 'btnScannerCodex', 'btnScannerClaude',
+    'scannerCodexCount', 'scannerClaudeCount', 'scannerDirFilter',
+    'scannerDirMeta', 'scannerSessionMeta', 'localSessionDirs', 'localSessionsList',
+    'bindFormError', 'btnCancelBindingModal', 'btnSaveBinding',
     'envModal', 'envModalTitle', 'envMeta', 'btnCloseEnvModal', 'btnRefreshEnvCheck',
     'envToolsList', 'switchNotifyWake', 'switchNotifyReview', 'envFormError',
     'btnCancelEnvModal', 'btnSaveSettings',
@@ -799,6 +810,12 @@ function openBindingModal(binding = null) {
     dom.fieldEnabled.checked = true;
   }
 
+  const initTool = dom.fieldTool.value === 'claude' ? 'claude' : 'codex';
+  state.scanner.activeTool = initTool;
+  state.scanner.selectedDir = dom.fieldCwd.value.trim();
+  state.scanner.dirQuery = '';
+  if (dom.scannerDirFilter) dom.scannerDirFilter.value = '';
+
   openModal(dom.bindingModal);
   void loadLocalSessions();
 }
@@ -917,37 +934,141 @@ async function handleFetchProjects() {
   }
 }
 
-async function loadLocalSessions() {
-  dom.localSessionsList.replaceChildren(createEl('div', 'field-hint', '正在扫描本机 ~/.codex 与 ~/.claude 会话…'));
-  const res = await apiRequest('GET', '/api/local-sessions');
-  if (!res.ok) {
-    dom.localSessionsList.replaceChildren(createEl('div', 'field-hint', res.data?.error || '扫描失败，可手动填写 Session ID'));
+function dirBaseName(cwd) {
+  if (!cwd) return '未记录目录';
+  const normalized = String(cwd).replace(/[\\/]+$/, '');
+  if (!normalized) return '/';
+  const parts = normalized.split(/[\\/]/).filter(Boolean);
+  return parts[parts.length - 1] || normalized;
+}
+
+function fmtShortDate(ts) {
+  if (!ts) return '';
+  const diffMs = Date.now() - ts;
+  if (diffMs >= 0 && diffMs < 60_000) return '刚刚';
+  if (diffMs >= 0 && diffMs < 3600_000) return `${Math.floor(diffMs / 60_000)} 分钟前`;
+  if (diffMs >= 0 && diffMs < 86_400_000) return `${Math.floor(diffMs / 3600_000)} 小时前`;
+  const d = new Date(ts);
+  if (Number.isNaN(d.getTime())) return '';
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mi = String(d.getMinutes()).padStart(2, '0');
+  return `${mm}-${dd} ${hh}:${mi}`;
+}
+
+function groupSessionsByDir(sessions) {
+  const map = new Map();
+  for (const s of sessions) {
+    const cwd = (s.cwd || '').trim() || '(未知目录)';
+    let entry = map.get(cwd);
+    if (!entry) {
+      entry = { cwd, name: dirBaseName(cwd), sessions: [], latestAt: 0 };
+      map.set(cwd, entry);
+    }
+    entry.sessions.push(s);
+    if ((s.updatedAt || 0) > entry.latestAt) entry.latestAt = s.updatedAt || 0;
+  }
+  const list = [...map.values()];
+  for (const g of list) {
+    g.sessions.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+  }
+  list.sort((a, b) => b.latestAt - a.latestAt);
+  return list;
+}
+
+function renderLocalSessionsPicker() {
+  const sc = state.scanner;
+  const codexList = Array.isArray(sc.data?.codex) ? sc.data.codex : [];
+  const claudeList = Array.isArray(sc.data?.claude) ? sc.data.claude : [];
+
+  dom.scannerCodexCount.textContent = String(codexList.length);
+  dom.scannerClaudeCount.textContent = String(claudeList.length);
+  dom.btnScannerCodex.classList.toggle('is-active', sc.activeTool === 'codex');
+  dom.btnScannerCodex.setAttribute('aria-selected', String(sc.activeTool === 'codex'));
+  dom.btnScannerClaude.classList.toggle('is-active', sc.activeTool === 'claude');
+  dom.btnScannerClaude.setAttribute('aria-selected', String(sc.activeTool === 'claude'));
+
+  if (sc.loading) {
+    dom.scannerDirMeta.textContent = '扫描中…';
+    dom.scannerSessionMeta.textContent = '';
+    dom.localSessionDirs.replaceChildren(createEl('div', 'field-hint', '正在扫描本机目录…'));
+    dom.localSessionsList.replaceChildren(createEl('div', 'field-hint', '正在扫描本机 ~/.codex 与 ~/.claude 会话…'));
     return;
   }
 
-  const all = [
-    ...(Array.isArray(res.data?.codex) ? res.data.codex : []),
-    ...(Array.isArray(res.data?.claude) ? res.data.claude : []),
-  ]
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0))
-    .slice(0, 15);
+  if (sc.error) {
+    dom.scannerDirMeta.textContent = '扫描失败';
+    dom.scannerSessionMeta.textContent = '';
+    dom.localSessionDirs.replaceChildren(createEl('div', 'field-hint', '—'));
+    dom.localSessionsList.replaceChildren(createEl('div', 'field-hint', sc.error));
+    return;
+  }
 
-  if (!all.length) {
+  const activeList = sc.activeTool === 'claude' ? claudeList : codexList;
+  const allDirs = groupSessionsByDir(activeList);
+  const q = (sc.dirQuery || '').trim().toLowerCase();
+  const visibleDirs = q
+    ? allDirs.filter((d) => d.cwd.toLowerCase().includes(q) || d.name.toLowerCase().includes(q))
+    : allDirs;
+
+  dom.scannerDirMeta.textContent = `${visibleDirs.length} 个目录`;
+
+  if (!visibleDirs.length) {
+    sc.selectedDir = '';
+    dom.scannerSessionMeta.textContent = '0 条';
+    const toolLabel = sc.activeTool === 'claude' ? 'Claude Code' : 'Codex';
+    dom.localSessionDirs.replaceChildren(
+      createEl('div', 'field-hint', q ? `未匹配到包含「${sc.dirQuery}」的目录` : `未扫描到 ${toolLabel} 历史目录`),
+    );
     dom.localSessionsList.replaceChildren(
-      createEl('div', 'field-hint', '未扫描到历史会话，留空 Session ID 将在首次唤醒时自动创建。'),
+      createEl('div', 'field-hint', `暂无可选的 ${toolLabel} Session，留空 Session ID 将在首次唤醒时自动创建。`),
     );
     return;
   }
 
-  const frag = document.createDocumentFragment();
-  for (const s of all) {
-    const item = createEl('button', 'session-pick');
+  if (!visibleDirs.some((d) => d.cwd === sc.selectedDir)) {
+    sc.selectedDir = visibleDirs[0].cwd;
+  }
+
+  // 渲染左侧：按工作目录分组列表
+  const dirFrag = document.createDocumentFragment();
+  for (const d of visibleDirs) {
+    const isActive = d.cwd === sc.selectedDir;
+    const btn = createEl('button', `dir-pick${isActive ? ' is-active' : ''}`);
+    btn.type = 'button';
+    btn.title = d.cwd;
+    btn.addEventListener('click', () => {
+      sc.selectedDir = d.cwd;
+      renderLocalSessionsPicker();
+    });
+
+    const top = createEl('div', 'dir-pick-top');
+    top.appendChild(createEl('span', 'dir-pick-name', d.name));
+    top.appendChild(createEl('span', 'dir-pick-badge tabular-nums', `${d.sessions.length}`));
+    btn.appendChild(top);
+    btn.appendChild(createEl('div', 'dir-pick-path mono', d.cwd));
+    dirFrag.appendChild(btn);
+  }
+  dom.localSessionDirs.replaceChildren(dirFrag);
+
+  // 渲染右侧：当前目录下的 Session 列表
+  const currentGroup = visibleDirs.find((d) => d.cwd === sc.selectedDir) || visibleDirs[0];
+  const sessionsInDir = currentGroup ? currentGroup.sessions : [];
+  dom.scannerSessionMeta.textContent = `${sessionsInDir.length} 条`;
+
+  const currentBoundSid = dom.fieldAgentSessionId.value.trim();
+  const sessFrag = document.createDocumentFragment();
+  for (const s of sessionsInDir) {
+    const isSelected = Boolean(currentBoundSid && currentBoundSid === s.sessionId && dom.fieldTool.value === s.tool);
+    const item = createEl('button', `session-pick${isSelected ? ' is-selected' : ''}`);
     item.type = 'button';
     item.addEventListener('click', () => {
       dom.fieldTool.value = s.tool;
       dom.fieldAgentSessionId.value = s.sessionId || '';
       if (s.cwd) dom.fieldCwd.value = s.cwd;
-      showToast(`已锁定 ${String(s.tool).toUpperCase()} Session`, 'ok');
+      renderLocalSessionsPicker();
+      showToast(`已锁定 ${dirBaseName(s.cwd)} · ${String(s.tool).toUpperCase()} Session`, 'ok');
     });
 
     const main = createEl('div', 'session-pick-main');
@@ -955,13 +1076,43 @@ async function loadLocalSessions() {
     title.appendChild(createEl('span', `tool-badge tool-${s.tool}`, TOOL_BADGE[s.tool] || String(s.tool).toUpperCase()));
     title.appendChild(createEl('span', 'session-pick-text', s.title || s.sessionId));
     main.appendChild(title);
-    main.appendChild(createEl('div', 'session-pick-sub mono', `${s.sessionId} · ${s.cwd || ''}`));
+
+    const timePart = fmtShortDate(s.updatedAt);
+    const subText = timePart ? `${shortId(s.sessionId, 18)} · ${timePart}` : s.sessionId;
+    main.appendChild(createEl('div', 'session-pick-sub mono', subText));
 
     item.appendChild(main);
-    item.appendChild(createEl('span', 'status-chip', '选用'));
-    frag.appendChild(item);
+    item.appendChild(createEl('span', `status-chip${isSelected ? ' is-picked' : ''}`, isSelected ? '已选用' : '选用'));
+    sessFrag.appendChild(item);
   }
-  dom.localSessionsList.replaceChildren(frag);
+  dom.localSessionsList.replaceChildren(sessFrag);
+}
+
+async function loadLocalSessions() {
+  state.scanner.loading = true;
+  state.scanner.error = '';
+  renderLocalSessionsPicker();
+
+  const res = await apiRequest('GET', '/api/local-sessions');
+  state.scanner.loading = false;
+  if (!res.ok) {
+    state.scanner.error = res.data?.error || '扫描失败，可手动填写 Session ID';
+    renderLocalSessionsPicker();
+    return;
+  }
+
+  const codex = Array.isArray(res.data?.codex) ? res.data.codex : [];
+  const claude = Array.isArray(res.data?.claude) ? res.data.claude : [];
+  state.scanner.data = { codex, claude };
+
+  // 若当前选中工具下无历史会话而另一款工具有，则智能切过去方便展示
+  if (state.scanner.activeTool === 'codex' && codex.length === 0 && claude.length > 0) {
+    state.scanner.activeTool = 'claude';
+  } else if (state.scanner.activeTool === 'claude' && claude.length === 0 && codex.length > 0) {
+    state.scanner.activeTool = 'codex';
+  }
+
+  renderLocalSessionsPicker();
 }
 
 async function handleSaveBinding(ev) {
@@ -1315,10 +1466,40 @@ function bindEvents() {
     }
   });
   dom.btnScanSessions.addEventListener('click', () => void loadLocalSessions());
+  dom.btnScannerCodex.addEventListener('click', () => {
+    state.scanner.activeTool = 'codex';
+    renderLocalSessionsPicker();
+  });
+  dom.btnScannerClaude.addEventListener('click', () => {
+    state.scanner.activeTool = 'claude';
+    renderLocalSessionsPicker();
+  });
+  dom.scannerDirFilter.addEventListener('input', () => {
+    state.scanner.dirQuery = dom.scannerDirFilter.value;
+    renderLocalSessionsPicker();
+  });
+  dom.fieldTool.addEventListener('change', () => {
+    const v = dom.fieldTool.value;
+    if (v === 'codex' || v === 'claude') {
+      state.scanner.activeTool = v;
+      renderLocalSessionsPicker();
+    }
+  });
+  dom.fieldCwd.addEventListener('change', () => {
+    const dir = dom.fieldCwd.value.trim();
+    if (dir) {
+      state.scanner.selectedDir = dir;
+      renderLocalSessionsPicker();
+    }
+  });
   dom.btnPickDir.addEventListener('click', async () => {
     if (!desktopBridge) return;
     const chosen = await desktopBridge.pickDirectory(dom.fieldCwd.value.trim());
-    if (chosen) dom.fieldCwd.value = chosen;
+    if (chosen) {
+      dom.fieldCwd.value = chosen;
+      state.scanner.selectedDir = chosen;
+      renderLocalSessionsPicker();
+    }
   });
   dom.bindForm.addEventListener('submit', (ev) => void handleSaveBinding(ev));
 

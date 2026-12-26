@@ -170,7 +170,7 @@ export async function createConnectorServer({
         }
 
         if (req.method === 'GET' && url.pathname === '/api/local-sessions') {
-          return sendJson(res, 200, scanAllLocalSessions(15));
+          return sendJson(res, 200, scanAllLocalSessions(120));
         }
 
         if (req.method === 'PUT' && url.pathname === '/api/settings') {

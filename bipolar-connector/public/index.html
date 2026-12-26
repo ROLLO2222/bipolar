@@ -327,13 +327,43 @@
             <span>保存后立即开启 OA 实时监听</span>
           </label>
 
-          <!-- 本机已有 Session 扫描区 -->
+          <!-- 本机已有 Session 三级筛选区（先选 Codex / Claude → 再选工作目录 → 最后选该目录下的 Session） -->
           <section class="scanner-box">
             <div class="scanner-header">
-              <span class="scanner-title">扫描本机已有 Session（Codex / Claude）</span>
+              <div class="scanner-header-left">
+                <span class="scanner-title">按目录选用本机 Session</span>
+                <div class="scanner-segmented" role="tablist" aria-label="选择本机工具">
+                  <button type="button" class="seg-btn is-active" id="btnScannerCodex" role="tab" aria-selected="true">
+                    Codex <span class="seg-count" id="scannerCodexCount">0</span>
+                  </button>
+                  <button type="button" class="seg-btn" id="btnScannerClaude" role="tab" aria-selected="false">
+                    Claude <span class="seg-count" id="scannerClaudeCount">0</span>
+                  </button>
+                </div>
+              </div>
               <button type="button" class="btn btn-glass btn-xs" id="btnScanSessions">刷新扫描</button>
             </div>
-            <div class="scanner-list" id="localSessionsList"></div>
+
+            <div class="scanner-filter-row">
+              <input id="scannerDirFilter" type="text" class="scanner-search" placeholder="筛选目录名或路径关键词…" autocomplete="off" />
+            </div>
+
+            <div class="scanner-columns">
+              <div class="scanner-col scanner-col-dirs">
+                <div class="scanner-col-label">
+                  <span>1. 选择项目目录</span>
+                  <span class="scanner-col-meta" id="scannerDirMeta">0 个目录</span>
+                </div>
+                <div class="scanner-dir-list" id="localSessionDirs"></div>
+              </div>
+              <div class="scanner-col scanner-col-sessions">
+                <div class="scanner-col-label">
+                  <span>2. 选择该目录下的 Session</span>
+                  <span class="scanner-col-meta" id="scannerSessionMeta">0 条</span>
+                </div>
+                <div class="scanner-list" id="localSessionsList"></div>
+              </div>
+            </div>
           </section>
 
           <div class="form-error is-hidden" id="bindFormError" role="alert"></div>
