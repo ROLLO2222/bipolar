@@ -16,7 +16,7 @@ import type { Clock } from '../clock.js';
 import type { Notifier } from './notifier.js';
 import type { AuditService } from './audit.js';
 import type { PolicyEngine } from './policy.js';
-import type { OrgService } from './org.js';
+import type { CodeDeckRevocationHooks, OrgService } from './org.js';
 import type { AgentService } from './agents.js';
 import type { ChatService } from './chat.js';
 import { DEFAULT_LIMITS, isLimitRelaxed, validateLimitValue, type Limits } from './limits.js';
@@ -163,6 +163,8 @@ function isRefObj(v: unknown): v is ChangeSetRef {
 }
 
 export class ChangeSetService {
+  private codeDeckRevocationHooks: CodeDeckRevocationHooks | null = null;
+
   constructor(
     private readonly db: DB,
     private readonly clock: Clock,
@@ -173,6 +175,10 @@ export class ChangeSetService {
     private readonly agents: AgentService,
     private readonly chat: ChatService,
   ) {}
+
+  setCodeDeckRevocationHooks(hooks: CodeDeckRevocationHooks): void {
+    this.codeDeckRevocationHooks = hooks;
+  }
 
   // ---------------------------------------------------------------------------
   // MCP 代办工具 1：query_org_and_permissions（按当前 Agent 范围裁剪，绝不暴露无权敏感项目）
@@ -787,6 +793,14 @@ export class ChangeSetService {
       this.notifier.emit({ type: 'org' });
       this.notifier.emit({ type: 'structure' });
       this.notifier.emit({ type: 'global' });
+      // P1-7: 直执变更（如 sysadmin Agent 停用部门分支）涉及权限收缩时必须广播 authz_changed 销毁在线保活 iframe
+      if (
+        directEffects.revokeCodeDeckDepartmentIds.size > 0 ||
+        directEffects.revokeCodeDeckUserIds.size > 0 ||
+        directEffects.disconnectUserIds.size > 0
+      ) {
+        this.notifier.emit({ type: 'authz_changed' });
+      }
     }
     this.audit.emitChanged({ actorUserId: owner.id });
 
@@ -1890,6 +1904,8 @@ export class ChangeSetService {
       wakeRoomIds: new Set<number>(),
       wakeParticipantIds: new Set<number>(),
       disconnectUserIds: new Set<number>(),
+      revokeCodeDeckUserIds: new Set<number>(),
+      revokeCodeDeckDepartmentIds: new Set<number>(),
     };
   }
 
@@ -1902,6 +1918,8 @@ export class ChangeSetService {
       wakeRoomIds?: number[];
       wakeParticipantIds?: number[];
       disconnectUserIds?: number[];
+      revokeCodeDeckUserIds?: number[];
+      revokeCodeDeckDepartmentIds?: number[];
     },
   ): void {
     bag.anyExecuted = true;
@@ -1911,6 +1929,8 @@ export class ChangeSetService {
     for (const id of exec.wakeRoomIds ?? []) bag.wakeRoomIds.add(id);
     for (const id of exec.wakeParticipantIds ?? []) bag.wakeParticipantIds.add(id);
     for (const id of exec.disconnectUserIds ?? []) bag.disconnectUserIds.add(id);
+    for (const id of exec.revokeCodeDeckUserIds ?? []) bag.revokeCodeDeckUserIds.add(id);
+    for (const id of exec.revokeCodeDeckDepartmentIds ?? []) bag.revokeCodeDeckDepartmentIds.add(id);
   }
 
   private flushPostCommit(bag: ReturnType<ChangeSetService['createPostCommitBag']>): void {
@@ -1920,6 +1940,12 @@ export class ChangeSetService {
     for (const rid of bag.wakeRoomIds) this.notifier.wakeRoom(rid);
     for (const pid of bag.wakeParticipantIds) this.notifier.wakeParticipant(pid);
     for (const uid of bag.disconnectUserIds) this.notifier.disconnectUser(uid);
+    if (bag.revokeCodeDeckUserIds.size > 0) {
+      this.codeDeckRevocationHooks?.revokeUsers([...bag.revokeCodeDeckUserIds], 'changeset_executed');
+    }
+    for (const deptId of bag.revokeCodeDeckDepartmentIds) {
+      this.codeDeckRevocationHooks?.revokeDepartmentMembers(deptId, 'changeset_department_disabled');
+    }
   }
 
   /** 在当前事务内执行单条变更项，返回产出 ID、一次性初始密码及提交后唤醒清单 */
@@ -1938,6 +1964,8 @@ export class ChangeSetService {
     wakeRoomIds?: number[];
     wakeParticipantIds?: number[];
     disconnectUserIds?: number[];
+    revokeCodeDeckUserIds?: number[];
+    revokeCodeDeckDepartmentIds?: number[];
   } {
     const p = item.params;
     switch (item.op) {
@@ -1977,6 +2005,7 @@ export class ChangeSetService {
           outputIds: { departmentId: deptId },
           wakeAgentIds: agentRows.map((x) => x.id),
           wakeRoomIds: roomRows.map((x) => x.id),
+          revokeCodeDeckDepartmentIds: [deptId],
         };
       }
       case 'enable_department': {
@@ -2009,7 +2038,7 @@ export class ChangeSetService {
       case 'update_user_role': {
         const userId = this.resolveId(p.userId, resolvedOutputs);
         this.org.updateUserRole(execUser, userId, p.role as UserRole, agentActor, ctx);
-        return { outputIds: { userId } };
+        return { outputIds: { userId }, revokeCodeDeckUserIds: [userId] };
       }
       case 'disable_user': {
         const userId = this.resolveId(p.userId, resolvedOutputs);
@@ -2019,6 +2048,7 @@ export class ChangeSetService {
           outputIds: { userId },
           wakeAgentIds: agents.map((a) => a.id),
           disconnectUserIds: [userId],
+          revokeCodeDeckUserIds: [userId],
         };
       }
       case 'enable_user': {
@@ -2044,9 +2074,16 @@ export class ChangeSetService {
       }
       case 'end_membership': {
         const membershipId = this.resolveId(p.membershipId, resolvedOutputs);
+        const mRow = this.db.prepare('SELECT user_id FROM memberships WHERE id = ?').get(membershipId) as
+          | { user_id: number }
+          | undefined;
         const agents = this.db.prepare('SELECT id FROM agents WHERE membership_id = ?').all(membershipId) as { id: number }[];
         this.org.endMembership(execUser, membershipId, agentActor, ctx);
-        return { outputIds: { membershipId }, wakeAgentIds: agents.map((a) => a.id) };
+        return {
+          outputIds: { membershipId },
+          wakeAgentIds: agents.map((a) => a.id),
+          revokeCodeDeckUserIds: mRow ? [mRow.user_id] : [],
+        };
       }
       case 'set_membership_scopes': {
         const membershipId = this.resolveId(p.membershipId, resolvedOutputs);

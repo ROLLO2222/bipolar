@@ -19,6 +19,12 @@ export interface Config {
   trustProxy: boolean;
   brandName: string;
   brandSubtitle: string;
+  /** 可选：用于加密 CodeDeck 连接凭据的主密钥（优先于 dataDir/.codedeck-seal.key） */
+  secretEncryptionKey?: string;
+  /** 是否允许连接内网/回环地址的 CodeDeck 实例（非生产默认 true，生产默认 false 以防 SSRF） */
+  codedeckAllowPrivateHosts?: boolean;
+  /** 生产环境内网部署时显式放行的 CodeDeck 主机白名单（逗号分隔 hostname） */
+  codedeckAllowedHosts?: string[];
 }
 
 export class ConfigError extends Error {}
@@ -74,5 +80,14 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
     trustProxy: env.TRUST_PROXY === '1' || env.TRUST_PROXY === 'true',
     brandName: (env.BRAND_NAME ?? '').trim() || 'Bipolar OA',
     brandSubtitle: (env.BRAND_SUBTITLE ?? '').trim() || '智能协同办公平台',
+    secretEncryptionKey: (env.OA_SECRET_ENCRYPTION_KEY ?? '').trim(),
+    codedeckAllowPrivateHosts:
+      env.CODEDECK_ALLOW_PRIVATE_HOSTS === '1' ||
+      env.CODEDECK_ALLOW_PRIVATE_HOSTS === 'true' ||
+      (!isProduction && env.CODEDECK_ALLOW_PRIVATE_HOSTS !== '0' && env.CODEDECK_ALLOW_PRIVATE_HOSTS !== 'false'),
+    codedeckAllowedHosts: (env.CODEDECK_ALLOWED_HOSTS ?? '')
+      .split(',')
+      .map((s) => s.trim().toLowerCase())
+      .filter(Boolean),
   };
 }

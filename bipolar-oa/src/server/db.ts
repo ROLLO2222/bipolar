@@ -21,7 +21,7 @@ import { LEGACY_THREAD_AI_STREAK } from './core/limits.js';
 import { hashPasswordSync } from './crypto.js';
 
 export type DB = Database.Database;
-export const CURRENT_SCHEMA_VERSION = 2;
+export const CURRENT_SCHEMA_VERSION = 3;
 
 const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -368,6 +368,107 @@ BEGIN
 END;
 `;
 
+const CODEDECK_SCHEMA = `
+CREATE TABLE IF NOT EXISTS codedeck_connections (
+  id INTEGER PRIMARY KEY,
+  name TEXT NOT NULL,
+  mode TEXT NOT NULL CHECK(mode IN ('platform', 'direct')),
+  portal_base_url TEXT,
+  direct_instance_url TEXT,
+  encrypted_secret TEXT NOT NULL,
+  account_email TEXT,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'disconnected', 'error')),
+  last_error TEXT,
+  last_synced_at INTEGER,
+  created_by_user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS codedeck_instances (
+  id INTEGER PRIMARY KEY,
+  connection_id INTEGER NOT NULL REFERENCES codedeck_connections(id) ON DELETE CASCADE,
+  remote_instance_id TEXT NOT NULL,
+  name TEXT NOT NULL,
+  base_url TEXT NOT NULL,
+  online INTEGER NOT NULL DEFAULT 0,
+  version TEXT,
+  workspace_scope_supported INTEGER NOT NULL DEFAULT 0,
+  bwrap_available INTEGER NOT NULL DEFAULT 0,
+  bwrap_reason TEXT,
+  workspaces_root TEXT,
+  sandbox_mode TEXT NOT NULL DEFAULT 'auto' CHECK(sandbox_mode IN ('auto', 'strict', 'off')),
+  last_synced_at INTEGER,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  UNIQUE(connection_id, remote_instance_id)
+);
+CREATE INDEX IF NOT EXISTS idx_cd_instances_conn ON codedeck_instances(connection_id);
+
+CREATE TABLE IF NOT EXISTS codedeck_user_workspaces (
+  id INTEGER PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  instance_id INTEGER NOT NULL REFERENCES codedeck_instances(id) ON DELETE CASCADE,
+  directory_path TEXT NOT NULL,
+  label TEXT NOT NULL,
+  allowed_providers_json TEXT NOT NULL DEFAULT '["claude","codex","antigravity"]',
+  allow_terminal INTEGER NOT NULL DEFAULT 1,
+  allow_create_project INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
+  assigned_by_user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cd_user_ws_active_user_inst
+  ON codedeck_user_workspaces(user_id, instance_id) WHERE status = 'active';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cd_user_ws_active_path
+  ON codedeck_user_workspaces(instance_id, directory_path) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_cd_user_ws_user ON codedeck_user_workspaces(user_id, status);
+
+CREATE TABLE IF NOT EXISTS codedeck_dept_shared_dirs (
+  id INTEGER PRIMARY KEY,
+  department_id INTEGER NOT NULL REFERENCES departments(id),
+  instance_id INTEGER NOT NULL REFERENCES codedeck_instances(id) ON DELETE CASCADE,
+  directory_path TEXT NOT NULL,
+  label TEXT NOT NULL,
+  access_mode TEXT NOT NULL DEFAULT 'ro' CHECK(access_mode IN ('ro', 'rw')),
+  status TEXT NOT NULL DEFAULT 'active' CHECK(status IN ('active', 'revoked')),
+  assigned_by_user_id INTEGER NOT NULL REFERENCES users(id),
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL,
+  revoked_at INTEGER
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_cd_dept_shared_active_path
+  ON codedeck_dept_shared_dirs(instance_id, directory_path) WHERE status = 'active';
+CREATE INDEX IF NOT EXISTS idx_cd_dept_shared_dept ON codedeck_dept_shared_dirs(department_id, status);
+
+CREATE TABLE IF NOT EXISTS codedeck_oauth_states (
+  state TEXT PRIMARY KEY,
+  user_id INTEGER NOT NULL REFERENCES users(id),
+  connection_name TEXT NOT NULL,
+  portal_base_url TEXT NOT NULL,
+  code_verifier TEXT NOT NULL,
+  pair_code TEXT NOT NULL,
+  redirect_uri TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  created_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS codedeck_pending_revocations (
+  id INTEGER PRIMARY KEY,
+  instance_id INTEGER NOT NULL REFERENCES codedeck_instances(id) ON DELETE CASCADE,
+  member_key TEXT NOT NULL,
+  reason TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  next_retry_at INTEGER NOT NULL,
+  last_error TEXT,
+  created_at INTEGER NOT NULL,
+  UNIQUE(instance_id, member_key)
+);
+CREATE INDEX IF NOT EXISTS idx_cd_pending_rev_retry ON codedeck_pending_revocations(next_retry_at);
+`;
+
 export interface OpenDbOptions {
   /** 用于首次初始化内置 admin 的初始密码（不传则仅执行结构迁移，不创建内置 admin） */
   initAdminPassword?: string;
@@ -426,6 +527,8 @@ export function migrateDatabase(db: DB, opts: OpenDbOptions = {}): void {
 
     // 2. 创建 9 张 OA 核心表及触发器
     db.exec(OA_SCHEMA);
+    // 2.5 创建 6 张 CodeDeck 云端工作台对接表（v3）
+    db.exec(CODEDECK_SCHEMA);
 
     // 3. 给现有 12 张基础表补齐可空/带安全默认值的新列
     const addedMachineLegacy = ensureColumn(db, 'machines', 'is_legacy', 'INTEGER NOT NULL DEFAULT 0');

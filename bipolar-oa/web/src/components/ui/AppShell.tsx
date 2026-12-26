@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import {
   BadgeCheck,
   Building2,
+  Cloud,
   Cpu,
   Download,
   History,
@@ -19,6 +20,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
   Sun,
+  TerminalSquare,
   Users,
   Workflow,
   type LucideIcon,
@@ -31,6 +33,7 @@ import { Drawer } from './Drawer.js';
 
 export type NavRoute =
   | 'workbench'
+  | 'ai-workspace'
   | 'rooms'
   | 'flow'
   | 'confirmations'
@@ -41,6 +44,7 @@ export type NavRoute =
   | 'users'
   | 'permissions'
   | 'projects'
+  | 'codedeck-admin'
   | 'agents'
   | 'guard'
   | 'audit'
@@ -77,6 +81,7 @@ export function AppShell({
   title,
   subtitle,
   primaryAction,
+  fullBleed = false,
   children,
 }: {
   route: NavRoute;
@@ -94,6 +99,7 @@ export function AppShell({
   title: string;
   subtitle?: string;
   primaryAction?: React.ReactNode;
+  fullBleed?: boolean;
   children: React.ReactNode;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -104,6 +110,7 @@ export function AppShell({
 
   const navItems: NavEntry[] = [
     { id: 'workbench', label: '工作台', Icon: LayoutGrid, group: 'office', visible: true },
+    { id: 'ai-workspace', label: 'AI 工作台', Icon: TerminalSquare, group: 'office', visible: true },
     {
       id: 'rooms',
       label: '协作聊天室',
@@ -130,6 +137,7 @@ export function AppShell({
     { id: 'users', label: '账号管理', Icon: Users, group: 'org', visible: isBossOrAdmin },
     { id: 'permissions', label: '岗位与权限', Icon: KeyRound, group: 'org', visible: isBossOrAdmin },
     { id: 'projects', label: '项目管理', Icon: Layers, group: 'org', visible: true },
+    { id: 'codedeck-admin', label: '云端工作区', Icon: Cloud, group: 'org', visible: isBossOrAdmin || head },
     { id: 'agents', label: 'Agent 总览', Icon: Network, group: 'org', visible: isBossOrAdmin || head },
 
     { id: 'guard', label: '安全限制', Icon: ShieldCheck, group: 'security', visible: isBossOrAdmin },
@@ -317,7 +325,7 @@ export function AppShell({
             </div>
           </header>
 
-          <div className="oa-content">{children}</div>
+          <div className={fullBleed ? 'oa-content !p-0 !overflow-hidden flex flex-col' : 'oa-content'}>{children}</div>
         </main>
       </div>
 

@@ -39,6 +39,20 @@ const FORBIDDEN_SECRET_KEYS = new Set([
   'createdusersecrets',
   'cookie',
   'authorization',
+  'encryptedsecret',
+  'encrypted_secret',
+  'bridgesecret',
+  'bridge_secret',
+  'codeverifier',
+  'code_verifier',
+  'handoffurl',
+  'handoff_url',
+  'launchurl',
+  'launch_url',
+  'accesstoken',
+  'access_token',
+  'paircode',
+  'pair_code',
 ]);
 
 /** 递归清洗对象中的敏感字段，防止任何口令、哈希或令牌落入审计日志 */
@@ -128,6 +142,7 @@ const SYSADMIN_CONFIG_ACTIONS = [
   'grant.',
   'deny.',
   'changeset.',
+  'codedeck.',
 ];
 
 export class AuditService {

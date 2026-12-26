@@ -81,6 +81,7 @@ async function main(): Promise<void> {
 
   const shutdown = (sig: string) => {
     console.log(`[bipolar-oa] 收到 ${sig}，正在安全关闭...`);
+    service.dispose();
     service.notifier.wakeAll();
     server.close(() => {
       try {

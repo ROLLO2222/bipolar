@@ -43,8 +43,14 @@ const USERNAME_RE = /^[a-zA-Z0-9._-]{2,40}$/;
 const VALID_ROLES = new Set<UserRole>(['boss', 'sysadmin', 'employee']);
 const VALID_SCOPE_DIMS = new Set<ScopeDimension>(['brand', 'region', 'store', 'shop', 'factory', 'entity']);
 
+export interface CodeDeckRevocationHooks {
+  revokeUsers: (userIds: number[], reason: string) => void;
+  revokeDepartmentMembers: (departmentId: number, reason: string) => void;
+}
+
 export class OrgService {
   private readonly startedAt: number;
+  private codeDeckRevocationHooks: CodeDeckRevocationHooks | null = null;
 
   constructor(
     private readonly db: DB,
@@ -56,6 +62,11 @@ export class OrgService {
     private readonly appVersion: string,
   ) {
     this.startedAt = clock.now();
+  }
+
+  /** 注册 CodeDeck 云端工作台实时撤销回调（在组织/账号变更提交后触发远端会话回收） */
+  setCodeDeckRevocationHooks(hooks: CodeDeckRevocationHooks): void {
+    this.codeDeckRevocationHooks = hooks;
   }
 
   /** 统计活跃且已完成改密的老板数量（可排除指定用户 ID） */
@@ -345,6 +356,7 @@ export class OrgService {
       this.notifier.emit({ type: 'agents', departmentId: deptId });
       this.notifier.emit({ type: 'authz_changed' });
       this.audit.emitChanged({ departmentId: deptId, actorUserId: actorUser.id });
+      this.codeDeckRevocationHooks?.revokeDepartmentMembers(deptId, 'department_disabled');
     };
     if (!ctx?.changeSetId) postCommit();
 
@@ -682,7 +694,12 @@ export class OrgService {
 
     for (const aid of revokedAgentIds) this.notifier.wakeAgent(aid);
     this.notifier.emit({ type: 'org' });
-    if (input.role !== undefined) this.notifier.emit({ type: 'authz_changed', userIds: [userId] });
+    if (input.role !== undefined) {
+      this.notifier.emit({ type: 'authz_changed', userIds: [userId] });
+      if (input.role !== target.role) {
+        this.codeDeckRevocationHooks?.revokeUsers([userId], 'user_role_changed');
+      }
+    }
     this.audit.emitChanged({ actorUserId: actorUser.id });
     return this.hydrateUser(this.policy.getUser(userId)!);
   }
@@ -811,6 +828,7 @@ export class OrgService {
       this.notifier.emit({ type: 'org' });
       this.notifier.emit({ type: 'authz_changed', userIds: [userId] });
       this.audit.emitChanged({ actorUserId: actorUser.id });
+      this.codeDeckRevocationHooks?.revokeUsers([userId], 'user_role_changed');
     }
     return this.hydrateUser(this.policy.getUser(userId)!);
   }
@@ -924,6 +942,7 @@ export class OrgService {
       this.notifier.emit({ type: 'agents', userId });
       this.notifier.emit({ type: 'authz_changed', userIds: [userId] });
       this.audit.emitChanged({ actorUserId: actorUser.id });
+      this.codeDeckRevocationHooks?.revokeUsers([userId], 'user_disabled');
     }
     return this.hydrateUser(this.policy.getUser(userId)!);
   }
@@ -1026,6 +1045,7 @@ export class OrgService {
     this.notifier.emit({ type: 'org' });
     this.notifier.emit({ type: 'authz_changed', userIds: [userId] });
     this.audit.emitChanged({ actorUserId: actorUser.id });
+    this.codeDeckRevocationHooks?.revokeUsers([userId], 'password_reset');
 
     return { user: this.hydrateUser(this.policy.getUser(userId)!), initialPassword };
   }
@@ -1077,6 +1097,7 @@ export class OrgService {
 
     this.notifier.disconnectUser(userId);
     this.audit.emitChanged({ actorUserId: userId });
+    this.codeDeckRevocationHooks?.revokeUsers([userId], 'password_changed');
     return { user: this.hydrateUser(this.policy.getUser(userId)!) };
   }
 
@@ -1273,6 +1294,7 @@ export class OrgService {
       this.notifier.emit({ type: 'agents', userId: target.id, departmentId: row.department_id });
       this.notifier.emit({ type: 'authz_changed', userIds: [target.id] });
       this.audit.emitChanged({ departmentId: row.department_id, actorUserId: actorUser.id });
+      this.codeDeckRevocationHooks?.revokeUsers([target.id], 'membership_ended');
     }
     return this.hydrateMembershipsForUsers([target.id]).get(target.id)!.find((m) => m.id === membershipId)!;
   }
@@ -1445,7 +1467,7 @@ export class OrgService {
       activeBossCount,
       canDisableBuiltinAdmin: builtinAdminActive && otherActiveBossCount >= 1,
       brand: this.getBrandConfig(),
-      backupHint: `建议每日定时运行 scripts/backup.sh 执行 SQLite 在线快照并同步至公司 NAS（保留 30 天）${lastBackupSource ? ` · 最近来源：${lastBackupSource === 'scheduled' ? '定时脚本' : '网页手动'}` : ''}。`,
+      backupHint: `建议每日定时运行 scripts/backup.sh 执行 SQLite 在线快照并同步至公司 NAS（保留 30 天），同时妥善备份凭据加密密钥文件 data/.codedeck-seal.key 或 OA_SECRET_ENCRYPTION_KEY${lastBackupSource ? ` · 最近来源：${lastBackupSource === 'scheduled' ? '定时脚本' : '网页手动'}` : ''}。`,
       lastBackupAt,
       lastBackupPath,
     };

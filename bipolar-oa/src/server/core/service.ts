@@ -12,6 +12,7 @@ import { OrgService } from './org.js';
 import { AgentService } from './agents.js';
 import { ChatService } from './chat.js';
 import { ChangeSetService } from './changeset.js';
+import { CodeDeckService, type CodeDeckServiceOptions } from './codedeck.js';
 import { AuthService } from '../http/auth.js';
 
 export class BipolarService {
@@ -22,6 +23,7 @@ export class BipolarService {
   readonly agents: AgentService;
   readonly chat: ChatService;
   readonly changeset: ChangeSetService;
+  readonly codedeck: CodeDeckService;
   readonly auth: AuthService;
 
   constructor(
@@ -29,6 +31,7 @@ export class BipolarService {
     readonly clock: Clock,
     readonly config: Config,
     readonly appVersion: string,
+    opts?: { codeDeck?: CodeDeckServiceOptions },
   ) {
     this.notifier = new Notifier();
     this.audit = new AuditService(db, clock, this.notifier);
@@ -48,6 +51,24 @@ export class BipolarService {
       this.agents,
       this.chat,
     );
+    this.codedeck = new CodeDeckService(db, clock, config, this.notifier, this.audit, this.policy, {
+      ...opts?.codeDeck,
+      getBrandName: () => this.org.getBrandConfig().name,
+    });
+    const revocationHooks = {
+      revokeUsers: (userIds: number[], reason: string) => {
+        void this.codedeck.revokeUsersOnAllInstances(userIds, reason).catch(() => {});
+      },
+      revokeDepartmentMembers: (departmentId: number, reason: string) => {
+        void this.codedeck.revokeDepartmentMembersOnAllInstances(departmentId, reason).catch(() => {});
+      },
+    };
+    this.org.setCodeDeckRevocationHooks(revocationHooks);
+    this.changeset.setCodeDeckRevocationHooks(revocationHooks);
     this.auth = new AuthService(db, clock, this.audit);
+  }
+
+  dispose(): void {
+    this.codedeck.dispose();
   }
 }

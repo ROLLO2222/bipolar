@@ -17,6 +17,11 @@ import type { SessionInfo } from '../../shared/audit.js';
 import type { GrantLevel, ScopeDimension, UserRole } from '../../shared/org.js';
 import type { GrantSubjectType, ProjectAccessMode, ProjectType } from '../../shared/chat.js';
 import type { TokenPurpose } from '../../shared/agent.js';
+import type {
+  CodeDeckProviderId,
+  CodeDeckSandboxMode,
+  CodeDeckSharedAccessMode,
+} from '../../shared/codedeck.js';
 
 export interface AuthedRequest extends Request {
   user?: UserRow;
@@ -81,6 +86,7 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
         waitMaxSeconds: service.config.waitMaxSeconds,
         roomOverridable: [...ROOM_OVERRIDABLE],
         brand: service.org.getBrandConfig(),
+        allowedFrameOrigins: service.codedeck.listAllowedFrameOrigins(),
       };
       res.json(payload);
     }),
@@ -111,6 +117,33 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       service.auth.logout(token);
       clearSessionCookie(res, isSecureCookie);
       res.json({ ok: true });
+    }),
+  );
+
+  // CodeDeck 平台 OAuth 授权浏览器回跳入口（放在统一 JSON 鉴权前，以便异常时优雅跳回前端提示页）
+  router.get(
+    '/codedeck/oauth/callback',
+    asyncHandler(async (req, res) => {
+      const token = parseCookie(req.headers.cookie, COOKIE_NAME);
+      const user = service.auth.authenticateSession(token);
+      if (!user || user.must_change_password === 1) {
+        res.redirect('/#/codedeck-admin?oauth=error&reason=' + encodeURIComponent('请先在 OA 中使用老板账号登录后再完成授权'));
+        return;
+      }
+      const errParam = typeof req.query.error === 'string' ? req.query.error.trim() : '';
+      if (errParam) {
+        res.redirect('/#/codedeck-admin?oauth=error&reason=' + encodeURIComponent(errParam === 'access_denied' ? '已取消 CodeDeck 平台授权' : errParam));
+        return;
+      }
+      const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+      const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+      try {
+        const result = await service.codedeck.completePlatformOAuth(user, { state, code });
+        res.redirect(`/#/codedeck-admin?oauth=ok&connectionId=${result.connection.id}`);
+      } catch (e: unknown) {
+        const msg = e instanceof Error ? e.message : '完成 CodeDeck 平台授权失败';
+        res.redirect('/#/codedeck-admin?oauth=error&reason=' + encodeURIComponent(msg.slice(0, 120)));
+      }
     }),
   );
 
@@ -893,6 +926,278 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
         return;
       }
       res.json({ user: service.org.disableUser(req.user!, adminRow.id) });
+    }),
+  );
+
+  // -------------------------------------------------------------------------
+  // CodeDeck 云端工作台对接（员工 AI 工作台 + 老板/管理员/部门负责人治理接口）
+  // -------------------------------------------------------------------------
+
+  router.get(
+    '/codedeck/my/workspaces',
+    asyncHandler((req, res) => {
+      res.json({ workspaces: service.codedeck.listMyWorkspaces(req.user!.id) });
+    }),
+  );
+
+  router.post(
+    '/codedeck/my/workspaces/:id/launch',
+    asyncHandler(async (req, res) => {
+      const workspaceId = intParam(req.params.id, 'workspaceId');
+      const base = service.config.publicUrl || getBaseUrl();
+      let oaOrigin: string | undefined;
+      try {
+        oaOrigin = new URL(base).origin;
+      } catch {
+        oaOrigin = undefined;
+      }
+      res.json(await service.codedeck.launchMyWorkspace(req.user!.id, workspaceId, oaOrigin));
+    }),
+  );
+
+  router.get(
+    '/codedeck/connections',
+    asyncHandler((req, res) => {
+      res.json({ connections: service.codedeck.listConnections(req.user!) });
+    }),
+  );
+
+  router.post(
+    '/codedeck/connections/platform/start',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as { name?: string; portalBaseUrl?: string; manualMode?: boolean };
+      const oaBaseUrl = service.config.publicUrl || getBaseUrl();
+      res.json(
+        await service.codedeck.startPlatformOAuth(
+          req.user!,
+          {
+            name: body.name ?? '',
+            portalBaseUrl: body.portalBaseUrl ?? '',
+            manualMode: body.manualMode === true,
+          },
+          oaBaseUrl,
+        ),
+      );
+    }),
+  );
+
+  router.post(
+    '/codedeck/connections/platform/complete',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as { state?: string; code?: string };
+      res.status(201).json(
+        await service.codedeck.completePlatformOAuth(req.user!, {
+          state: body.state ?? '',
+          code: body.code ?? '',
+        }),
+      );
+    }),
+  );
+
+  router.post(
+    '/codedeck/connections/direct',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        name?: string;
+        instanceUrl?: string;
+        bridgeSecret?: string;
+        sandboxMode?: CodeDeckSandboxMode;
+      };
+      res.status(201).json(
+        await service.codedeck.createDirectConnection(req.user!, {
+          name: body.name ?? '',
+          instanceUrl: body.instanceUrl ?? '',
+          bridgeSecret: body.bridgeSecret ?? '',
+          sandboxMode: body.sandboxMode,
+        }),
+      );
+    }),
+  );
+
+  router.post(
+    '/codedeck/connections/:id/sync',
+    asyncHandler(async (req, res) => {
+      const connectionId = intParam(req.params.id, 'connectionId');
+      res.json(await service.codedeck.syncConnectionInstances(req.user!, connectionId));
+    }),
+  );
+
+  router.delete(
+    '/codedeck/connections/:id',
+    asyncHandler(async (req, res) => {
+      const connectionId = intParam(req.params.id, 'connectionId');
+      await service.codedeck.deleteConnection(req.user!, connectionId);
+      res.json({ ok: true });
+    }),
+  );
+
+  router.get(
+    '/codedeck/instances',
+    asyncHandler((req, res) => {
+      res.json({ instances: service.codedeck.listInstances(req.user!) });
+    }),
+  );
+
+  router.patch(
+    '/codedeck/instances/:id/sandbox',
+    asyncHandler(async (req, res) => {
+      const instanceId = intParam(req.params.id, 'instanceId');
+      const { sandboxMode } = (req.body ?? {}) as { sandboxMode?: CodeDeckSandboxMode };
+      const instance = await service.codedeck.updateInstanceSandboxMode(
+        req.user!,
+        instanceId,
+        sandboxMode as CodeDeckSandboxMode,
+      );
+      res.json({ instance });
+    }),
+  );
+
+  router.get(
+    '/codedeck/instances/:id/directories',
+    asyncHandler(async (req, res) => {
+      const instanceId = intParam(req.params.id, 'instanceId');
+      res.json(await service.codedeck.listRemoteDirectories(req.user!, instanceId));
+    }),
+  );
+
+  router.post(
+    '/codedeck/instances/:id/directories',
+    asyncHandler(async (req, res) => {
+      const instanceId = intParam(req.params.id, 'instanceId');
+      const body = (req.body ?? {}) as {
+        folderName?: string;
+        parentSubdir?: '' | 'workspaces' | 'shared';
+        label?: string;
+      };
+      const directory = await service.codedeck.createRemoteDirectory(req.user!, instanceId, {
+        folderName: body.folderName ?? '',
+        parentSubdir: body.parentSubdir,
+        label: body.label,
+      });
+      res.status(201).json({ directory });
+    }),
+  );
+
+  router.get(
+    '/codedeck/user-workspaces',
+    asyncHandler((req, res) => {
+      const instanceId = req.query.instanceId ? intParam(req.query.instanceId, 'instanceId') : undefined;
+      const includeRevoked = req.query.includeRevoked === '1' || req.query.includeRevoked === 'true';
+      res.json({ workspaces: service.codedeck.listUserWorkspaces(req.user!, { instanceId, includeRevoked }) });
+    }),
+  );
+
+  router.post(
+    '/codedeck/user-workspaces',
+    asyncHandler((req, res) => {
+      const body = (req.body ?? {}) as {
+        userId?: number;
+        instanceId?: number;
+        directoryPath?: string;
+        label?: string;
+        allowedProviders?: CodeDeckProviderId[];
+        allowTerminal?: boolean;
+        allowCreateProject?: boolean;
+      };
+      const workspace = service.codedeck.assignUserWorkspace(req.user!, {
+        userId: Number(body.userId),
+        instanceId: Number(body.instanceId),
+        directoryPath: body.directoryPath ?? '',
+        label: body.label,
+        allowedProviders: body.allowedProviders,
+        allowTerminal: body.allowTerminal,
+        allowCreateProject: body.allowCreateProject,
+      });
+      res.status(201).json({ workspace });
+    }),
+  );
+
+  router.patch(
+    '/codedeck/user-workspaces/:id',
+    asyncHandler(async (req, res) => {
+      const workspaceId = intParam(req.params.id, 'workspaceId');
+      const body = (req.body ?? {}) as {
+        directoryPath?: string;
+        label?: string;
+        allowedProviders?: CodeDeckProviderId[];
+        allowTerminal?: boolean;
+        allowCreateProject?: boolean;
+      };
+      const workspace = await service.codedeck.updateUserWorkspace(req.user!, workspaceId, body);
+      res.json({ workspace });
+    }),
+  );
+
+  router.delete(
+    '/codedeck/user-workspaces/:id',
+    asyncHandler(async (req, res) => {
+      const workspaceId = intParam(req.params.id, 'workspaceId');
+      await service.codedeck.revokeUserWorkspace(req.user!, workspaceId);
+      res.json({ ok: true });
+    }),
+  );
+
+  router.get(
+    '/codedeck/dept-shared-dirs',
+    asyncHandler((req, res) => {
+      const departmentId = req.query.departmentId ? intParam(req.query.departmentId, 'departmentId') : undefined;
+      const instanceId = req.query.instanceId ? intParam(req.query.instanceId, 'instanceId') : undefined;
+      const includeRevoked = req.query.includeRevoked === '1' || req.query.includeRevoked === 'true';
+      res.json({
+        sharedDirs: service.codedeck.listDeptSharedDirs(req.user!, { departmentId, instanceId, includeRevoked }),
+      });
+    }),
+  );
+
+  router.post(
+    '/codedeck/dept-shared-dirs',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as {
+        departmentId?: number;
+        instanceId?: number;
+        directoryPath?: string;
+        label?: string;
+        accessMode?: CodeDeckSharedAccessMode;
+      };
+      const sharedDir = await service.codedeck.createDeptSharedDir(req.user!, {
+        departmentId: Number(body.departmentId),
+        instanceId: Number(body.instanceId),
+        directoryPath: body.directoryPath ?? '',
+        label: body.label,
+        accessMode: body.accessMode,
+      });
+      res.status(201).json({ sharedDir });
+    }),
+  );
+
+  router.patch(
+    '/codedeck/dept-shared-dirs/:id',
+    asyncHandler(async (req, res) => {
+      const sharedDirId = intParam(req.params.id, 'sharedDirId');
+      const body = (req.body ?? {}) as {
+        directoryPath?: string;
+        label?: string;
+        accessMode?: CodeDeckSharedAccessMode;
+      };
+      const sharedDir = await service.codedeck.updateDeptSharedDir(req.user!, sharedDirId, body);
+      res.json({ sharedDir });
+    }),
+  );
+
+  router.delete(
+    '/codedeck/dept-shared-dirs/:id',
+    asyncHandler(async (req, res) => {
+      const sharedDirId = intParam(req.params.id, 'sharedDirId');
+      await service.codedeck.revokeDeptSharedDir(req.user!, sharedDirId);
+      res.json({ ok: true });
+    }),
+  );
+
+  router.post(
+    '/codedeck/revocations/flush',
+    asyncHandler(async (req, res) => {
+      service.policy.requireAdminOrBoss(req.user!, '刷新待补偿的 CodeDeck 撤销队列');
+      res.json(await service.codedeck.flushPendingRevocations());
     }),
   );
 

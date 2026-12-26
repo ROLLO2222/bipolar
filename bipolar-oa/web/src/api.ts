@@ -10,6 +10,16 @@ import type {
   ChangeEventDto,
   ChangeSetApproveResultDto,
   ChangeSetDto,
+  CodeDeckConnectionDto,
+  CodeDeckDeptSharedDirDto,
+  CodeDeckInstanceDto,
+  CodeDeckLaunchResponseDto,
+  CodeDeckOAuthStartResponseDto,
+  CodeDeckProviderId,
+  CodeDeckRemoteDirectoryDto,
+  CodeDeckSandboxMode,
+  CodeDeckSharedAccessMode,
+  CodeDeckUserWorkspaceDto,
   DepartmentDto,
   DownloadsCatalogDto,
   EffectiveProjectPermissionDto,
@@ -20,6 +30,7 @@ import type {
   GrantSubjectType,
   LimitsDto,
   MembershipDto,
+  MyCodeDeckWorkspaceDto,
   OverviewDto,
   ProjectAccessMode,
   ProjectDenyDto,
@@ -254,6 +265,98 @@ export const api = {
   runBackup: () => request<{ backupPath: string; ts: number }>('POST', '/api/system/backup'),
   disableBuiltinAdmin: () => request<{ user: UserDto }>('POST', '/api/system/disable-builtin-admin'),
   downloads: () => request<DownloadsCatalogDto>('GET', '/api/downloads'),
+
+  // CodeDeck 云端工作台对接（员工 AI 工作台 + 老板/管理员/部门负责人治理）
+  codeDeckMyWorkspaces: () => request<{ workspaces: MyCodeDeckWorkspaceDto[] }>('GET', '/api/codedeck/my/workspaces'),
+  codeDeckLaunchWorkspace: (id: number) =>
+    request<CodeDeckLaunchResponseDto>('POST', `/api/codedeck/my/workspaces/${id}/launch`),
+  codeDeckConnections: () => request<{ connections: CodeDeckConnectionDto[] }>('GET', '/api/codedeck/connections'),
+  codeDeckStartPlatformOAuth: (body: { name: string; portalBaseUrl: string; manualMode?: boolean }) =>
+    request<CodeDeckOAuthStartResponseDto>('POST', '/api/codedeck/connections/platform/start', body),
+  codeDeckCompletePlatformOAuth: (body: { state: string; code: string }) =>
+    request<{ connection: CodeDeckConnectionDto; instances: CodeDeckInstanceDto[] }>(
+      'POST',
+      '/api/codedeck/connections/platform/complete',
+      body,
+    ),
+  codeDeckCreateDirectConnection: (body: {
+    name: string;
+    instanceUrl: string;
+    bridgeSecret: string;
+    sandboxMode?: CodeDeckSandboxMode;
+  }) =>
+    request<{ connection: CodeDeckConnectionDto; instance: CodeDeckInstanceDto }>(
+      'POST',
+      '/api/codedeck/connections/direct',
+      body,
+    ),
+  codeDeckSyncConnection: (id: number) =>
+    request<{ connection: CodeDeckConnectionDto; instances: CodeDeckInstanceDto[] }>(
+      'POST',
+      `/api/codedeck/connections/${id}/sync`,
+    ),
+  codeDeckDeleteConnection: (id: number) => request<{ ok: true }>('DELETE', `/api/codedeck/connections/${id}`),
+  codeDeckInstances: () => request<{ instances: CodeDeckInstanceDto[] }>('GET', '/api/codedeck/instances'),
+  codeDeckUpdateInstanceSandbox: (id: number, sandboxMode: CodeDeckSandboxMode) =>
+    request<{ instance: CodeDeckInstanceDto }>('PATCH', `/api/codedeck/instances/${id}/sandbox`, { sandboxMode }),
+  codeDeckListRemoteDirectories: (instanceId: number) =>
+    request<{ workspacesRoot: string | null; directories: CodeDeckRemoteDirectoryDto[] }>(
+      'GET',
+      `/api/codedeck/instances/${instanceId}/directories`,
+    ),
+  codeDeckCreateRemoteDirectory: (
+    instanceId: number,
+    body: { folderName: string; parentSubdir?: '' | 'workspaces' | 'shared'; label?: string },
+  ) => request<{ directory: CodeDeckRemoteDirectoryDto }>('POST', `/api/codedeck/instances/${instanceId}/directories`, body),
+  codeDeckUserWorkspaces: (params?: { instanceId?: number; includeRevoked?: boolean }) => {
+    const sp = new URLSearchParams();
+    if (params?.instanceId) sp.set('instanceId', String(params.instanceId));
+    if (params?.includeRevoked) sp.set('includeRevoked', '1');
+    const q = sp.toString();
+    return request<{ workspaces: CodeDeckUserWorkspaceDto[] }>('GET', `/api/codedeck/user-workspaces${q ? `?${q}` : ''}`);
+  },
+  codeDeckAssignUserWorkspace: (body: {
+    userId: number;
+    instanceId: number;
+    directoryPath: string;
+    label?: string;
+    allowedProviders?: CodeDeckProviderId[];
+    allowTerminal?: boolean;
+    allowCreateProject?: boolean;
+  }) => request<{ workspace: CodeDeckUserWorkspaceDto }>('POST', '/api/codedeck/user-workspaces', body),
+  codeDeckUpdateUserWorkspace: (
+    id: number,
+    body: {
+      directoryPath?: string;
+      label?: string;
+      allowedProviders?: CodeDeckProviderId[];
+      allowTerminal?: boolean;
+      allowCreateProject?: boolean;
+    },
+  ) => request<{ workspace: CodeDeckUserWorkspaceDto }>('PATCH', `/api/codedeck/user-workspaces/${id}`, body),
+  codeDeckRevokeUserWorkspace: (id: number) => request<{ ok: true }>('DELETE', `/api/codedeck/user-workspaces/${id}`),
+  codeDeckDeptSharedDirs: (params?: { departmentId?: number; instanceId?: number; includeRevoked?: boolean }) => {
+    const sp = new URLSearchParams();
+    if (params?.departmentId) sp.set('departmentId', String(params.departmentId));
+    if (params?.instanceId) sp.set('instanceId', String(params.instanceId));
+    if (params?.includeRevoked) sp.set('includeRevoked', '1');
+    const q = sp.toString();
+    return request<{ sharedDirs: CodeDeckDeptSharedDirDto[] }>('GET', `/api/codedeck/dept-shared-dirs${q ? `?${q}` : ''}`);
+  },
+  codeDeckCreateDeptSharedDir: (body: {
+    departmentId: number;
+    instanceId: number;
+    directoryPath: string;
+    label?: string;
+    accessMode?: CodeDeckSharedAccessMode;
+  }) => request<{ sharedDir: CodeDeckDeptSharedDirDto }>('POST', '/api/codedeck/dept-shared-dirs', body),
+  codeDeckUpdateDeptSharedDir: (
+    id: number,
+    body: { directoryPath?: string; label?: string; accessMode?: CodeDeckSharedAccessMode },
+  ) => request<{ sharedDir: CodeDeckDeptSharedDirDto }>('PATCH', `/api/codedeck/dept-shared-dirs/${id}`, body),
+  codeDeckRevokeDeptSharedDir: (id: number) => request<{ ok: true }>('DELETE', `/api/codedeck/dept-shared-dirs/${id}`),
+  codeDeckFlushRevocations: () =>
+    request<{ attempted: number; succeeded: number }>('POST', '/api/codedeck/revocations/flush'),
 };
 
 export function subscribeStream(

@@ -94,6 +94,7 @@ export function createTestEnv(opts?: { adminPassword?: string; waitMaxSeconds?: 
     service,
     adminUser,
     close: () => {
+      service.dispose();
       service.notifier.wakeAll();
       db.close();
     },
@@ -128,6 +129,7 @@ export async function startHttpTestServer(opts?: { waitMaxSeconds?: number }): P
     env,
     baseUrl,
     close: async () => {
+      env.service.dispose();
       env.service.notifier.wakeAll();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       env.db.close();

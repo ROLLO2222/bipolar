@@ -3,13 +3,14 @@
  * - 统一管理登录会话、首次强制改密拦截、SSE 实时事件订阅（含权限变更立即清空本地视图并重载）、
  *   浅色液态玻璃 / 暗夜指挥台双主题切换、以及 #/confirm/:token 确认链接直达定位。
  */
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { OverviewDto, SessionInfo } from '../../src/shared/api.js';
 import { api, subscribeStream } from './api.js';
 import { AppShell, ToastProvider, useToast, type NavRoute } from './components/ui/index.js';
 import { LoginPage } from './pages/LoginPage.js';
 import { ProfilePage } from './pages/ProfilePage.js';
 import { WorkbenchPage } from './pages/WorkbenchPage.js';
+import { CloudWorkspacePage } from './pages/CloudWorkspacePage.js';
 import { RoomsPage } from './pages/RoomsPage.js';
 import { FlowBoard } from './pages/FlowBoard.js';
 import { ConfirmationsPage } from './pages/ConfirmationsPage.js';
@@ -19,6 +20,7 @@ import { DepartmentsPage } from './pages/DepartmentsPage.js';
 import { UsersPage } from './pages/UsersPage.js';
 import { PermissionsPage } from './pages/PermissionsPage.js';
 import { ProjectsPage } from './pages/ProjectsPage.js';
+import { CodeDeckAdminPage, type CodeDeckOAuthCallbackResult } from './pages/CodeDeckAdminPage.js';
 import { AgentsOverviewPage } from './pages/AgentsOverviewPage.js';
 import { GuardPage } from './pages/GuardPage.js';
 import { AuditPage } from './pages/AuditPage.js';
@@ -26,6 +28,7 @@ import { SettingsPage } from './pages/SettingsPage.js';
 
 const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
   workbench: { title: '工作台', subtitle: '待确认变更单与跨部门协作一览' },
+  'ai-workspace': { title: 'AI 工作台', subtitle: '已分配个人目录与部门共享资料的隔离云端开发环境' },
   rooms: { title: '协作聊天室', subtitle: '跨部门人机协作、实名插话与防死循环控制' },
   flow: { title: '实时流转看板', subtitle: '基于真实会话成员、在线态与点名接力的拓扑追踪' },
   confirmations: { title: '确认中心', subtitle: 'AI 代办变更单核对、原子审批与一次性凭证闭环' },
@@ -36,20 +39,42 @@ const ROUTE_TITLES: Record<NavRoute, { title: string; subtitle: string }> = {
   users: { title: '账号管理', subtitle: '员工花名册、初始密码、分级重置与账号启停' },
   permissions: { title: '岗位与权限', subtitle: '兼岗任职、部门负责人、业务范围与生效权限核查' },
   projects: { title: '项目管理', subtitle: '协作空间成员授权、敏感项目双授权与重新准入' },
+  'codedeck-admin': { title: '云端工作区', subtitle: 'CodeDeck 平台/VPS 连接、员工目录隔离分配与部门共享资料治理' },
   agents: { title: 'Agent 总览', subtitle: '全局/本部门 Agent 监控、总大脑切换与分级撤权' },
   guard: { title: '安全限制', subtitle: 'G1–G10 防 AI 死循环参数、全局急停与拦截流水' },
   audit: { title: '操作记录', subtitle: '数据库层防篡改只追加安全审计日志' },
   settings: { title: '系统设置', subtitle: '系统健康自检、品牌定制、在线备份与内置 admin 收尾' },
 };
 
-function parseHashRoute(): { route: NavRoute; confirmToken: string | null } {
-  const hash = window.location.hash.replace(/^#\/?/, '');
-  if (hash.startsWith('confirm/')) {
-    return { route: 'confirmations', confirmToken: decodeURIComponent(hash.slice('confirm/'.length)) };
+function parseHashRoute(): {
+  route: NavRoute;
+  confirmToken: string | null;
+  hashQuery: string;
+} {
+  const raw = window.location.hash.replace(/^#\/?/, '');
+  const qIdx = raw.indexOf('?');
+  const pathPart = qIdx >= 0 ? raw.slice(0, qIdx) : raw;
+  const hashQuery = qIdx >= 0 ? raw.slice(qIdx + 1) : '';
+  if (pathPart.startsWith('confirm/')) {
+    return { route: 'confirmations', confirmToken: decodeURIComponent(pathPart.slice('confirm/'.length)), hashQuery };
   }
-  const key = hash.split('/')[0] as NavRoute;
-  if (key in ROUTE_TITLES) return { route: key, confirmToken: null };
-  return { route: 'workbench', confirmToken: null };
+  const key = pathPart.split('/')[0] as NavRoute;
+  if (key in ROUTE_TITLES) return { route: key, confirmToken: null, hashQuery };
+  return { route: 'workbench', confirmToken: null, hashQuery };
+}
+
+function parseOAuthResult(query: string): CodeDeckOAuthCallbackResult | null {
+  if (!query) return null;
+  const sp = new URLSearchParams(query);
+  const oauth = sp.get('oauth');
+  if (oauth === 'ok') {
+    const cid = sp.get('connectionId');
+    return { status: 'ok', connectionId: cid ? Number(cid) : undefined };
+  }
+  if (oauth === 'error') {
+    return { status: 'error', reason: sp.get('reason') || '完成 CodeDeck 平台授权失败' };
+  }
+  return null;
 }
 
 function AppInner() {
@@ -62,6 +87,16 @@ function AppInner() {
   const initHash = parseHashRoute();
   const [route, setRoute] = useState<NavRoute>(initHash.route);
   const [confirmToken, setConfirmToken] = useState<string | null>(initHash.confirmToken);
+  const [codeDeckOAuthResult, setCodeDeckOAuthResult] = useState<CodeDeckOAuthCallbackResult | null>(() =>
+    initHash.route === 'codedeck-admin' ? parseOAuthResult(initHash.hashQuery) : null,
+  );
+  // AI 工作台保活与安全销毁状态：首次切入后挂载，登出/权限变更/切换账号时递增 epoch 立即销毁 iframe
+  const [aiWorkspaceMounted, setAiWorkspaceMounted] = useState<boolean>(initHash.route === 'ai-workspace');
+  const [aiWorkspaceEpoch, setAiWorkspaceEpoch] = useState<number>(0);
+  // 首次加载文档时冻结生效的 CSP frame-src Origin 集合，若后续新增了新 VPS 实例则自动刷新文档以载入新 CSP（P1-2）
+  const initialDocFrameOriginsRef = useRef<Set<string> | null>(null);
+  const routeRef = useRef<NavRoute>(route);
+  routeRef.current = route;
 
   const [focusedProjectId, setFocusedProjectId] = useState<number | null>(null);
   const [focusedRoomId, setFocusedRoomId] = useState<number | null>(null);
@@ -90,20 +125,39 @@ function AppInner() {
       const parsed = parseHashRoute();
       setRoute(parsed.route);
       setConfirmToken(parsed.confirmToken);
+      if (parsed.route === 'codedeck-admin') {
+        const oauthRes = parseOAuthResult(parsed.hashQuery);
+        if (oauthRes) setCodeDeckOAuthResult(oauthRes);
+      }
+      if (parsed.route === 'ai-workspace') {
+        setAiWorkspaceMounted(true);
+      }
     };
     window.addEventListener('hashchange', onHash);
     return () => window.removeEventListener('hashchange', onHash);
   }, []);
 
+  useEffect(() => {
+    if (route === 'ai-workspace') {
+      setAiWorkspaceMounted(true);
+    }
+  }, [route]);
+
   const navigate = useCallback((next: NavRoute) => {
     setRoute(next);
     setConfirmToken(null);
+    if (next === 'ai-workspace') {
+      setAiWorkspaceMounted(true);
+    }
     window.location.hash = `#/${next}`;
   }, []);
 
   const loadSession = useCallback(async () => {
     try {
       const s = await api.session();
+      if (!initialDocFrameOriginsRef.current) {
+        initialDocFrameOriginsRef.current = new Set(s.allowedFrameOrigins ?? []);
+      }
       setSession(s);
       if (s.brand?.name) {
         document.title = `${s.brand.name} · ${s.brand.subtitle}`;
@@ -145,8 +199,12 @@ function AppInner() {
     const unsub = subscribeStream(
       (ev) => {
         if (ev.type === 'authz_changed') {
-          // B5：权限变化立即清空视图缓存并重拉会话与概览
+          // B5：权限变化立即清空视图缓存、销毁 AI 工作台 iframe 并重拉会话与概览
           setOverview(null);
+          setAiWorkspaceEpoch((e) => e + 1);
+          if (routeRef.current !== 'ai-workspace') {
+            setAiWorkspaceMounted(false);
+          }
           void loadSession();
         } else {
           void refreshOverview();
@@ -160,8 +218,11 @@ function AppInner() {
 
   const handleLogout = async () => {
     await api.logout().catch(() => {});
+    setAiWorkspaceMounted(false);
+    setAiWorkspaceEpoch((e) => e + 1);
     setOverview(null);
     setConfirmToken(null);
+    setCodeDeckOAuthResult(null);
     await loadSession();
   };
 
@@ -220,7 +281,20 @@ function AppInner() {
       onLogout={handleLogout}
       title={meta.title}
       subtitle={meta.subtitle}
+      fullBleed={route === 'ai-workspace'}
     >
+      {/* AI 工作台保活容器：切换 OA 页面时保留会话，登出/权限变更/账号切换时立即销毁重建 */}
+      {aiWorkspaceMounted ? (
+        <div className={route === 'ai-workspace' ? 'h-full flex flex-col min-h-0' : 'hidden'}>
+          <CloudWorkspacePage
+            key={`${user.id}-${aiWorkspaceEpoch}`}
+            user={user}
+            initialDocFrameOrigins={initialDocFrameOriginsRef.current}
+            onNavigate={navigate}
+          />
+        </div>
+      ) : null}
+
       {route === 'workbench' ? (
         <WorkbenchPage
           overview={overview}
@@ -301,6 +375,19 @@ function AppInner() {
       {route === 'permissions' ? <PermissionsPage refreshTick={refreshTick} /> : null}
       {route === 'projects' ? (
         <ProjectsPage user={user} refreshTick={refreshTick} onRefreshOverview={refreshOverview} />
+      ) : null}
+      {route === 'codedeck-admin' ? (
+        <CodeDeckAdminPage
+          user={user}
+          refreshTick={refreshTick}
+          oauthResult={codeDeckOAuthResult}
+          onClearOAuthResult={() => {
+            setCodeDeckOAuthResult(null);
+            if (window.location.hash.includes('?')) {
+              window.location.hash = '#/codedeck-admin';
+            }
+          }}
+        />
       ) : null}
       {route === 'agents' ? <AgentsOverviewPage user={user} refreshTick={refreshTick} /> : null}
       {route === 'guard' ? (

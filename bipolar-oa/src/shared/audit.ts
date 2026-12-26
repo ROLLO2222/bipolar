@@ -56,4 +56,6 @@ export interface SessionInfo {
   waitMaxSeconds: number;
   roomOverridable: string[];
   brand: BrandConfigDto;
+  /** 当前后端 CSP frame-src 已放行的 CodeDeck 实例 Origin 列表（供前端检测是否需刷新文档生效新 CSP） */
+  allowedFrameOrigins?: string[];
 }
