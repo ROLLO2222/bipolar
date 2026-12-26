@@ -1439,14 +1439,16 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     }),
   );
 
+  const NAS_IO_IDLE_TIMEOUT_MS = 120_000;
+
   router.get(
     '/nas/spaces/:id/download',
     asyncHandler(async (req, res) => {
       const spaceId = intParam(req.params.id, 'spaceId');
       const relPath = typeof req.query.path === 'string' ? req.query.path : '';
       const { realFile, filename } = await service.nas.resolveDownloadForUser(req.user!, spaceId, relPath);
-      req.setTimeout(0);
-      res.setTimeout(0);
+      req.setTimeout(NAS_IO_IDLE_TIMEOUT_MS, () => req.destroy(new Error('文件下载连接空闲超时')));
+      res.setTimeout(NAS_IO_IDLE_TIMEOUT_MS);
       res.removeHeader('Pragma');
       res.setHeader('Cache-Control', 'private, no-cache');
       res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -1467,8 +1469,8 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
       const spaceId = intParam(req.params.id, 'spaceId');
       const dir = typeof req.query.dir === 'string' ? req.query.dir : '';
       const name = typeof req.query.name === 'string' ? req.query.name : '';
-      req.setTimeout(0);
-      res.setTimeout(0);
+      req.setTimeout(NAS_IO_IDLE_TIMEOUT_MS, () => req.destroy(new Error('文件上传连接空闲超时')));
+      res.setTimeout(NAS_IO_IDLE_TIMEOUT_MS);
       try {
         const result = await service.nas.saveUploadedStream(req.user!, spaceId, dir, name, req);
         res.status(201).json(result);
@@ -1478,6 +1480,74 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
         }
         throw e;
       }
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/uploads/init',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const body = (req.body ?? {}) as {
+        dir?: string;
+        name?: string;
+        totalSize?: number;
+        lastModified?: number | null;
+        chunkSize?: number;
+      };
+      const result = await service.nas.initChunkedUpload(req.user!, spaceId, {
+        dir: body.dir,
+        name: body.name ?? '',
+        totalSize: Number(body.totalSize),
+        lastModified: body.lastModified ?? null,
+        chunkSize: body.chunkSize,
+      });
+      res.status(201).json(result);
+    }),
+  );
+
+  router.put(
+    '/nas/spaces/:id/uploads/:uploadId/chunk',
+    asyncHandler(async (req, res) => {
+      if (req.readableEnded) {
+        throw invalid('分片上传须使用 application/octet-stream 原始二进制流，不可使用 JSON 请求体。');
+      }
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const uploadId = String(req.params.uploadId ?? '');
+      const rawOffset = typeof req.query.offset === 'string' ? req.query.offset : '';
+      if (!/^\d+$/.test(rawOffset)) {
+        throw invalid('缺少有效的分片偏移量 offset。');
+      }
+      const offset = Number(rawOffset);
+      req.setTimeout(NAS_IO_IDLE_TIMEOUT_MS, () => req.destroy(new Error('分片上传连接空闲超时')));
+      res.setTimeout(NAS_IO_IDLE_TIMEOUT_MS);
+      try {
+        const result = await service.nas.appendUploadChunk(req.user!, spaceId, uploadId, offset, req);
+        res.json(result);
+      } catch (e) {
+        if (e instanceof HubError && e.httpStatus === 413) {
+          res.setHeader('Connection', 'close');
+        }
+        throw e;
+      }
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/:id/uploads/:uploadId/complete',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const uploadId = String(req.params.uploadId ?? '');
+      const result = await service.nas.completeChunkedUpload(req.user!, spaceId, uploadId);
+      res.status(201).json(result);
+    }),
+  );
+
+  router.delete(
+    '/nas/spaces/:id/uploads/:uploadId',
+    asyncHandler(async (req, res) => {
+      const spaceId = intParam(req.params.id, 'spaceId');
+      const uploadId = String(req.params.uploadId ?? '');
+      res.json(await service.nas.abortChunkedUpload(req.user!, spaceId, uploadId));
     }),
   );
 

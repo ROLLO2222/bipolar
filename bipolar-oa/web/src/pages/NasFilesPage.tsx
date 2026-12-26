@@ -34,6 +34,7 @@ import {
   Trash2,
   Upload,
   WifiOff,
+  X,
 } from 'lucide-react';
 import type {
   NasFileEntryDto,
@@ -43,7 +44,7 @@ import type {
   NasTextPreviewDto,
   UserDto,
 } from '../../../src/shared/api.js';
-import { api, ApiError } from '../api.js';
+import { api, ApiError, isUploadAbortedError, type NasUploadProgress } from '../api.js';
 import { formatTime, isDeptHead } from '../util.js';
 import {
   Button,
@@ -61,11 +62,38 @@ import {
 function formatBytes(bytes: number | null | undefined): string {
   if (bytes === null || bytes === undefined || !Number.isFinite(bytes) || bytes < 0) return '—';
   if (bytes === 0) return '0 B';
+  if (bytes >= 1024 * 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024 / 1024).toFixed(2)} TB`;
   if (bytes >= 1024 * 1024 * 1024) return `${(bytes / 1024 / 1024 / 1024).toFixed(2)} GB`;
   if (bytes >= 1024 * 1024) return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
   if (bytes >= 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${bytes} B`;
 }
+
+function formatSpeed(bytesPerSec: number): string {
+  if (!Number.isFinite(bytesPerSec) || bytesPerSec <= 0) return '测速中…';
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+function formatEta(remainingBytes: number, speedBytesPerSec: number): string {
+  if (remainingBytes <= 0) return '即将完成';
+  if (!Number.isFinite(speedBytesPerSec) || speedBytesPerSec <= 0) return '预计时间计算中…';
+  const secs = Math.max(1, Math.ceil(remainingBytes / speedBytesPerSec));
+  if (secs < 60) return `剩余约 ${secs} 秒`;
+  const mins = Math.floor(secs / 60);
+  const remSecs = secs % 60;
+  if (mins < 60) return remSecs > 0 ? `剩余约 ${mins} 分 ${remSecs} 秒` : `剩余约 ${mins} 分钟`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `剩余约 ${hours} 小时 ${remMins} 分钟` : `剩余约 ${hours} 小时`;
+}
+
+interface UploadUiState extends NasUploadProgress {
+  fileIndex: number;
+  totalFiles: number;
+  fileName: string;
+}
+
+const UPLOAD_CHUNK_THRESHOLD_BYTES = 16 * 1024 * 1024;
 
 function spaceTypeLabel(t: NasSpaceType): string {
   if (t === 'department') return '部门';
@@ -131,8 +159,10 @@ export function NasFilesPage({
 
   // 上传状态
   const uploadInputRef = useRef<HTMLInputElement>(null);
+  const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadAbortReasonRef = useRef<'user' | 'authz' | 'unmount' | null>(null);
   const [uploading, setUploading] = useState(false);
-  const [uploadProgressText, setUploadProgressText] = useState('');
+  const [uploadState, setUploadState] = useState<UploadUiState | null>(null);
 
   // 预览抽屉状态
   const [previewEntry, setPreviewEntry] = useState<NasFileEntryDto | null>(null);
@@ -155,11 +185,21 @@ export function NasFilesPage({
   const [deleteTarget, setDeleteTarget] = useState<NasFileEntryDto | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
 
-  // 防竞态请求序号
+  // 防竞态请求序号与当前浏览位置快照
   const spacesReqSeqRef = useRef(0);
   const filesReqSeqRef = useRef(0);
   const previewReqSeqRef = useRef(0);
   const prevAuthzEpochRef = useRef(authzEpoch);
+  const selectedSpaceIdRef = useRef<number | null>(selectedSpaceId);
+  const currentPathRef = useRef<string>(currentPath);
+
+  useEffect(() => {
+    selectedSpaceIdRef.current = selectedSpaceId;
+  }, [selectedSpaceId]);
+
+  useEffect(() => {
+    currentPathRef.current = currentPath;
+  }, [currentPath]);
 
   // 每分钟更新一次倒计时基准时间
   useEffect(() => {
@@ -218,12 +258,14 @@ export function NasFilesPage({
     try {
       const res = await api.nasListFiles(spaceId, relPath);
       if (seq !== filesReqSeqRef.current) return;
+      if (selectedSpaceIdRef.current !== spaceId || currentPathRef.current !== relPath) return;
       setEntries(res.entries);
       setMaxUploadBytes(res.maxUploadBytes);
       // 同步最新的空间权限/在线状态
       setSpaces((prev) => prev.map((s) => (s.id === res.space.id ? res.space : s)));
     } catch (e) {
       if (seq !== filesReqSeqRef.current) return;
+      if (selectedSpaceIdRef.current !== spaceId || currentPathRef.current !== relPath) return;
       setEntries([]);
       setFilesError(e instanceof ApiError ? e.message : '读取目录内容失败。');
     } finally {
@@ -238,10 +280,14 @@ export function NasFilesPage({
     void loadSpaces();
   }, [loadSpaces, refreshTick]);
 
-  // authz_changed 安全回收：立即关闭预览与所有操作弹框并清空旧缓存
+  // authz_changed 安全回收：立即中止上传、关闭预览与所有操作弹框并清空旧缓存
   useEffect(() => {
     if (authzEpoch === prevAuthzEpochRef.current) return;
     prevAuthzEpochRef.current = authzEpoch;
+    if (uploadAbortRef.current) {
+      uploadAbortReasonRef.current = 'authz';
+      uploadAbortRef.current.abort();
+    }
     closePreview();
     setMkdirOpen(false);
     setMkdirName('');
@@ -253,6 +299,16 @@ export function NasFilesPage({
     setFilesError('');
     void loadSpaces();
   }, [authzEpoch, closePreview, loadSpaces]);
+
+  // 组件卸载时中止进行中的上传请求
+  useEffect(() => {
+    return () => {
+      if (uploadAbortRef.current) {
+        uploadAbortReasonRef.current = 'unmount';
+        uploadAbortRef.current.abort();
+      }
+    };
+  }, []);
 
   // 选中空间或目录变更时加载文件列表
   useEffect(() => {
@@ -343,9 +399,20 @@ export function NasFilesPage({
     }
   };
 
+  const handleCancelUpload = () => {
+    if (!uploadAbortRef.current) return;
+    uploadAbortReasonRef.current = 'user';
+    uploadAbortRef.current.abort();
+  };
+
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0 || !activeSpace) return;
+    // 防重入：已有上传任务进行中时忽略重复触发
+    if (uploadAbortRef.current) {
+      e.target.value = '';
+      return;
+    }
     const files = Array.from(fileList);
     // 重置 input，以便下次可重复选择同名文件
     e.target.value = '';
@@ -367,28 +434,94 @@ export function NasFilesPage({
 
     const targetSpaceId = activeSpace.id;
     const targetDir = currentPath;
+    const controller = new AbortController();
+    uploadAbortRef.current = controller;
+    uploadAbortReasonRef.current = null;
     setUploading(true);
     let okCount = 0;
-    let failMsg = '';
+    let cancelled = false;
     try {
       for (let i = 0; i < validFiles.length; i += 1) {
+        if (controller.signal.aborted) {
+          cancelled = true;
+          break;
+        }
         const f = validFiles[i];
-        setUploadProgressText(`正在上传 ${i + 1}/${validFiles.length}：${f.name}`);
+        const isChunked = f.size > UPLOAD_CHUNK_THRESHOLD_BYTES;
+        setUploadState({
+          fileIndex: i + 1,
+          totalFiles: validFiles.length,
+          fileName: f.name,
+          loadedBytes: 0,
+          totalBytes: f.size,
+          percent: 0,
+          speedBytesPerSec: 0,
+          resumed: false,
+          chunked: isChunked,
+        });
         try {
-          await api.nasUploadFile(targetSpaceId, targetDir, f);
+          await api.nasUploadFile(targetSpaceId, targetDir, f, {
+            signal: controller.signal,
+            abortOnCancel: true,
+            // 仅在用户主动取消或权限变更时通知服务端清理 .part；切页卸载保留 .part 支持重选续传
+            shouldAbortServer: () => uploadAbortReasonRef.current !== 'unmount',
+            chunkThresholdBytes: UPLOAD_CHUNK_THRESHOLD_BYTES,
+            onProgress: (p) => {
+              if (controller.signal.aborted) return;
+              setUploadState({
+                fileIndex: i + 1,
+                totalFiles: validFiles.length,
+                fileName: f.name,
+                ...p,
+              });
+            },
+          });
           okCount += 1;
         } catch (err) {
-          failMsg = `${f.name}：${err instanceof ApiError ? err.message : '上传失败'}`;
-          showToast(failMsg);
+          if (controller.signal.aborted || isUploadAbortedError(err)) {
+            cancelled = true;
+            break;
+          }
+          const detail = err instanceof ApiError ? err.message : '网络异常，上传中断';
+          const tip = isChunked ? '（可重新选择同一文件自动续传）' : '';
+          showToast(`${f.name}：${detail}${tip}`);
         }
       }
-      if (okCount > 0) {
+
+      const reason = uploadAbortReasonRef.current;
+      if (reason === 'unmount') return;
+
+      if (cancelled) {
+        if (reason === 'authz') {
+          showToast('权限已变更，已自动中止当前上传。');
+        } else {
+          showToast(
+            okCount > 0
+              ? `已取消上传并清理未完成分片（已完成 ${okCount}/${validFiles.length} 个文件）`
+              : '已取消上传并清理临时分片',
+          );
+        }
+      } else if (okCount > 0) {
         showToast(okCount === validFiles.length ? `已成功上传 ${okCount} 个文件` : `成功上传 ${okCount}/${validFiles.length} 个文件`);
+      }
+
+      if (
+        okCount > 0 &&
+        reason !== 'authz' &&
+        selectedSpaceIdRef.current === targetSpaceId &&
+        currentPathRef.current === targetDir
+      ) {
         await loadFiles(targetSpaceId, targetDir, { silent: true });
       }
     } finally {
-      setUploading(false);
-      setUploadProgressText('');
+      if (uploadAbortRef.current === controller) {
+        uploadAbortRef.current = null;
+      }
+      uploadAbortReasonRef.current = null;
+      if (uploadAbortRef.current === null) {
+        setUploading(false);
+        setUploadState(null);
+      }
     }
   };
 
@@ -670,6 +803,7 @@ export function NasFilesPage({
                           ref={uploadInputRef}
                           type="file"
                           multiple
+                          disabled={uploading}
                           className="hidden"
                           onChange={(e) => void handleFilesSelected(e)}
                         />
@@ -772,13 +906,86 @@ export function NasFilesPage({
                   </div>
                 </div>
 
-                {uploading && uploadProgressText ? (
+                {uploading && uploadState ? (
                   <div
-                    className="rounded-[10px] px-3 py-1.5 flex items-center gap-2 text-[12px]"
-                    style={{ background: 'var(--oa-brand-soft)', color: 'var(--oa-brand)' }}
+                    className="rounded-[12px] px-3.5 py-2.5 space-y-2"
+                    style={{
+                      background: 'var(--oa-brand-soft)',
+                      border: '1px solid var(--oa-hairline)',
+                    }}
                   >
-                    <Loader2 size={13} className="animate-spin shrink-0" />
-                    <span className="truncate">{uploadProgressText}</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
+                        <Loader2
+                          size={13.5}
+                          className="animate-spin shrink-0"
+                          style={{ color: 'var(--oa-brand)' }}
+                        />
+                        <span
+                          className="text-[12.5px] font-semibold truncate max-w-[320px]"
+                          style={{ color: 'var(--oa-text)' }}
+                          title={uploadState.fileName}
+                        >
+                          正在上传 {uploadState.fileIndex}/{uploadState.totalFiles}：{uploadState.fileName}
+                        </span>
+                        {uploadState.chunked ? <Chip tone="brand">分片传输</Chip> : null}
+                        {uploadState.resumed ? <Chip tone="ok">断点续传</Chip> : null}
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span
+                          className="text-[12.5px] font-bold tabular-nums"
+                          style={{ color: 'var(--oa-brand)' }}
+                        >
+                          {Math.min(100, Math.max(0, uploadState.percent)).toFixed(
+                            uploadState.percent > 0 && uploadState.percent < 100 ? 1 : 0,
+                          )}
+                          %
+                        </span>
+                        <Button
+                          variant="danger-glass"
+                          size="sm"
+                          onClick={handleCancelUpload}
+                          title="中止上传并清理未完成的临时分片"
+                        >
+                          <X size={13} strokeWidth={2} />
+                          <span>取消</span>
+                        </Button>
+                      </div>
+                    </div>
+
+                    <div
+                      className="h-1.5 w-full rounded-full overflow-hidden"
+                      style={{ background: 'rgba(120, 120, 128, 0.16)' }}
+                      role="progressbar"
+                      aria-valuenow={Math.round(uploadState.percent)}
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                    >
+                      <div
+                        className="h-full rounded-full transition-all duration-150 ease-out"
+                        style={{
+                          width: `${Math.min(100, Math.max(0, uploadState.percent))}%`,
+                          background: 'var(--oa-brand)',
+                        }}
+                      />
+                    </div>
+
+                    <div
+                      className="flex flex-wrap items-center justify-between gap-2 text-[11.5px] tabular-nums"
+                      style={{ color: 'var(--oa-text-2)' }}
+                    >
+                      <span>
+                        {formatBytes(uploadState.loadedBytes)} / {formatBytes(uploadState.totalBytes)}
+                      </span>
+                      <span>
+                        {formatSpeed(uploadState.speedBytesPerSec)} ·{' '}
+                        {formatEta(
+                          Math.max(0, uploadState.totalBytes - uploadState.loadedBytes),
+                          uploadState.speedBytesPerSec,
+                        )}
+                      </span>
+                    </div>
                   </div>
                 ) : null}
               </div>

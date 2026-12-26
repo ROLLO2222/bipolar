@@ -103,8 +103,8 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env, argv: string[] 
       .filter(Boolean)
       .map((s) => path.resolve(s)),
     nasMaxUploadBytes: env.NAS_MAX_UPLOAD_BYTES
-      ? intEnv(env, 'NAS_MAX_UPLOAD_BYTES', 100 * 1024 * 1024, 1024, 2048 * 1024 * 1024)
-      : intEnv(env, 'NAS_MAX_UPLOAD_MB', 100, 1, 2048) * 1024 * 1024,
+      ? intEnv(env, 'NAS_MAX_UPLOAD_BYTES', 100 * 1024 * 1024, 1024, 51200 * 1024 * 1024)
+      : intEnv(env, 'NAS_MAX_UPLOAD_MB', 100, 1, 51200) * 1024 * 1024,
     nasMaxAgentReadBytes: env.NAS_MAX_AGENT_READ_BYTES
       ? intEnv(env, 'NAS_MAX_AGENT_READ_BYTES', 256 * 1024, 1024, 4 * 1024 * 1024)
       : intEnv(env, 'NAS_MAX_AGENT_READ_KB', 256, 1, 4096) * 1024,

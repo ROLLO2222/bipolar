@@ -136,3 +136,25 @@ export interface NasStatusDto {
   maxAgentReadBytes: number;
   maxAgentWriteBytes: number;
 }
+
+export interface NasUploadInitResponseDto {
+  uploadId: string;
+  spaceId: number;
+  relativePath: string;
+  totalSize: number;
+  chunkSize: number;
+  uploadedBytes: number;
+  resumed: boolean;
+  expiresAt: number;
+}
+
+export interface NasUploadChunkResponseDto {
+  uploadId: string;
+  uploadedBytes: number;
+  totalSize: number;
+}
+
+export interface NasUploadCompleteResponseDto {
+  relativePath: string;
+  sizeBytes: number;
+}

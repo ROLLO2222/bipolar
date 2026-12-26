@@ -69,6 +69,10 @@ async function main(): Promise<void> {
   }
 
   const server = http.createServer(app);
+  // 解除 Node 默认 5 分钟单请求总时长硬限制以支持内网 NAS 大文件与 SSE 长连接，
+  // 同时设置 120s Socket 空闲无数据超时，防止半开死连接死锁续传会话或 Slow-body 滞留
+  server.requestTimeout = 0;
+  server.setTimeout(120_000);
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(config.port, config.host, () => resolve());

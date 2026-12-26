@@ -32,6 +32,9 @@ import type {
   NasSpaceType,
   NasStatusDto,
   NasTextPreviewDto,
+  NasUploadChunkResponseDto,
+  NasUploadCompleteResponseDto,
+  NasUploadInitResponseDto,
 } from '../../shared/nas.js';
 import { userRowToActor, type Actor, type AuditContext, type McpActor, type UserRow } from './context.js';
 import type { Notifier } from './notifier.js';
@@ -109,7 +112,39 @@ export interface NasAccessDecision {
 const SLUG_RE = /^[a-z0-9][a-z0-9_-]{0,48}$/;
 const SENTINEL_FILENAME = '.bipolar-nas-mount.json';
 const UPLOAD_TMP_PREFIX = '.oa-upload-';
+const UPLOAD_ID_RE = /^[a-f0-9]{32}$/;
+const DEFAULT_CHUNK_BYTES = 32 * 1024 * 1024;
+const MIN_CHUNK_BYTES = 64 * 1024;
+const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
+const UPLOAD_SESSION_TTL_MS = 12 * 3600 * 1000;
+const MAX_UPLOAD_SESSIONS_PER_USER = 16;
+const MAX_UPLOAD_SESSIONS_GLOBAL = 128;
 const WIN_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
+const NAS_NOT_FOUND_ADVICE = '用 nas_list_spaces 确认你有权限访问的 NAS 空间与路径后再调用。';
+
+interface ChunkedUploadSession {
+  uploadId: string;
+  userId: number;
+  spaceId: number;
+  relTarget: string;
+  absPath: string;
+  parentReal: string;
+  tmpPath: string;
+  totalSize: number;
+  chunkSize: number;
+  uploadedBytes: number;
+  lastModified: number | null;
+  busy: boolean;
+  aborted: boolean;
+  activeStream: Readable | null;
+  createdAt: number;
+  updatedAt: number;
+  expiresAt: number;
+}
+
+function nasNotFound(message: string): HubError {
+  return notFound(message, NAS_NOT_FOUND_ADVICE);
+}
 
 const IGNORED_EXACT = new Set([
   '@eadir',
@@ -317,6 +352,12 @@ function bufferLooksBinary(buf: Buffer): boolean {
 }
 
 export class NasService {
+  /** 活跃的分片断点续传会话（按 uploadId 索引，仅存服务端内存，零 DB Schema 变更） */
+  private readonly uploadSessions = new Map<string, ChunkedUploadSession>();
+  /** 并发 init 配额预占计数器，防止异步创建 .part 期间绕过单用户/全局会话上限 */
+  private readonly pendingInitByUser = new Map<number, number>();
+  private pendingInitGlobal = 0;
+
   constructor(
     private readonly db: DB,
     private readonly clock: Clock,
@@ -641,7 +682,7 @@ export class NasService {
         st = await fsp.lstat(cursor);
       } catch (e: unknown) {
         if (e && typeof e === 'object' && 'code' in e && (e as { code?: string }).code === 'ENOENT') {
-          throw notFound(`路径不存在：${relPath}`);
+          throw nasNotFound(`路径不存在：${relPath}`);
         }
         throw e;
       }
@@ -1666,9 +1707,9 @@ export class NasService {
 
   listGrants(actorUser: UserRow, spaceId: number): NasAccessGrantDto[] {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     if (!this.canUserManageSpace(actorUser, space)) {
-      if (space.is_sensitive === 1) throw notFound('NAS 空间不存在或无权访问。');
+      if (space.is_sensitive === 1) throw nasNotFound('NAS 空间不存在或无权访问。');
       throw forbidden('无权查看该 NAS 空间的授权列表。');
     }
     const now = this.clock.now();
@@ -1849,9 +1890,9 @@ export class NasService {
 
   listDenies(actorUser: UserRow, spaceId: number): NasAccessDenyDto[] {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     if (!this.canUserManageSpace(actorUser, space)) {
-      if (space.is_sensitive === 1) throw notFound('NAS 空间不存在或无权访问。');
+      if (space.is_sensitive === 1) throw nasNotFound('NAS 空间不存在或无权访问。');
       throw forbidden('无权查看该 NAS 空间的拒绝名单。');
     }
     const rows = this.db
@@ -1989,7 +2030,7 @@ export class NasService {
         ? this.evaluateUserNasAccess(principal.user, space)
         : this.evaluateAgentNasAccess(principal.actor, space, { requireWrite });
     if (!dec.allowed || !dec.level) {
-      if (space.is_sensitive === 1) throw notFound('NAS 空间不存在或无权访问。');
+      if (space.is_sensitive === 1) throw nasNotFound('NAS 空间不存在或无权访问。');
       throw forbidden(dec.reason ?? '无权访问该 NAS 空间。');
     }
     if (requireWrite && dec.level !== 'rw') {
@@ -2010,7 +2051,7 @@ export class NasService {
     rawRelPath?: string,
   ): Promise<{ space: NasSpaceRow; currentPath: string; entries: NasFileEntryDto[]; decision: NasAccessDecision }> {
     const space = this.resolveSpaceByIdOrSlug(spaceIdOrSlug);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     const decision = this.assertAuthorizedActor(principal, space, false);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
     const { relPath, absPath } = await this.resolveSafePathInSpace(space, spaceRootReal, rawRelPath, { allowRoot: true });
@@ -2076,7 +2117,7 @@ export class NasService {
     | { kind: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
   > {
     const space = this.resolveSpaceByIdOrSlug(spaceIdOrSlug);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor(principal, space, false);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
     const { relPath, absPath } = await this.resolveSafePathInSpace(space, spaceRootReal, rawRelPath, { allowRoot: false });
@@ -2158,7 +2199,7 @@ export class NasService {
     | { mode: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
   > {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, false);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
     const { relPath, absPath } = await this.resolveSafePathInSpace(space, spaceRootReal, rawRelPath, { allowRoot: false });
@@ -2183,7 +2224,7 @@ export class NasService {
     rawRelPath: string,
   ): Promise<{ realFile: string; filename: string; space: NasSpaceRow }> {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, false);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
     const { relPath, absPath } = await this.resolveSafePathInSpace(space, spaceRootReal, rawRelPath, { allowRoot: false });
@@ -2211,7 +2252,7 @@ export class NasService {
     opts?: { maxBytes?: number },
   ): Promise<{ relativePath: string; sizeBytes: number; overwritten: boolean }> {
     const space = this.resolveSpaceByIdOrSlug(spaceIdOrSlug);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor(principal, space, true);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
     const { relPath, absPath, parentReal } = await this.resolveSafePathInSpace(space, spaceRootReal, rawRelPath, {
@@ -2296,7 +2337,7 @@ export class NasService {
     stream: Readable,
   ): Promise<{ relativePath: string; sizeBytes: number }> {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, true);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
 
@@ -2392,9 +2433,420 @@ export class NasService {
     return { relativePath: relTarget, sizeBytes: totalBytes };
   }
 
+  // =========================================================================
+  // 大文件分片断点续传（支持 2GB–50GB 内网设计/视频文件，零 DB Schema 变更）
+  // =========================================================================
+
+  /** 惰性清理超过 TTL 且非写入中的过期上传会话并移除残留 .part 文件 */
+  private async cleanupExpiredUploadSessions(): Promise<void> {
+    const now = this.clock.now();
+    const expired: ChunkedUploadSession[] = [];
+    for (const s of this.uploadSessions.values()) {
+      if (!s.busy && s.expiresAt <= now) {
+        expired.push(s);
+      }
+    }
+    for (const s of expired) {
+      this.uploadSessions.delete(s.uploadId);
+      await fsp.unlink(s.tmpPath).catch(() => {});
+    }
+  }
+
+  /** 获取并强校验分片上传会话归属（严禁跨用户或跨空间劫持会话） */
+  private requireOwnedUploadSession(user: UserRow, spaceId: number, uploadId: string): ChunkedUploadSession {
+    const id = String(uploadId ?? '').trim().toLowerCase();
+    if (!UPLOAD_ID_RE.test(id)) {
+      throw nasNotFound('上传会话不存在或已过期，请重新发起上传。');
+    }
+    const session = this.uploadSessions.get(id);
+    if (!session || session.userId !== user.id || session.spaceId !== spaceId) {
+      throw nasNotFound('上传会话不存在或已过期，请重新发起上传。');
+    }
+    if (session.expiresAt <= this.clock.now() && !session.busy) {
+      this.uploadSessions.delete(session.uploadId);
+      void fsp.unlink(session.tmpPath).catch(() => {});
+      throw nasNotFound('上传会话已过期，请重新发起上传。');
+    }
+    return session;
+  }
+
+  /** 初始化或恢复分片上传会话（同用户/空间/目标路径/总大小/修改时间一致且 .part 完整时自动续传） */
+  async initChunkedUpload(
+    user: UserRow,
+    spaceId: number,
+    input: { dir?: string; name: string; totalSize: number; lastModified?: number | null; chunkSize?: number },
+  ): Promise<NasUploadInitResponseDto> {
+    await this.cleanupExpiredUploadSessions();
+
+    const space = this.getSpace(spaceId);
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
+    this.assertAuthorizedActor({ kind: 'user', user }, space, true);
+    const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
+
+    const totalSize = Number(input.totalSize);
+    if (!Number.isSafeInteger(totalSize) || totalSize < 0) {
+      throw invalid('文件总大小 totalSize 必须为非负整数。');
+    }
+    if (totalSize > this.config.nasMaxUploadBytes) {
+      throw payloadTooLarge(
+        `文件体积超出单文件上传上限（${Math.round(this.config.nasMaxUploadBytes / 1024 / 1024)} MB）。`,
+      );
+    }
+
+    const reqChunk = input.chunkSize !== undefined && input.chunkSize !== null ? Number(input.chunkSize) : DEFAULT_CHUNK_BYTES;
+    if (!Number.isSafeInteger(reqChunk) || reqChunk < MIN_CHUNK_BYTES || reqChunk > MAX_CHUNK_BYTES) {
+      throw invalid(`分片大小 chunkSize 必须在 ${MIN_CHUNK_BYTES / 1024} KB 至 ${MAX_CHUNK_BYTES / 1024 / 1024} MB 之间。`);
+    }
+
+    const lastModified =
+      input.lastModified !== undefined && input.lastModified !== null && Number.isFinite(Number(input.lastModified)) && Number(input.lastModified) >= 0
+        ? Math.floor(Number(input.lastModified))
+        : null;
+
+    const cleanDir = normalizeNasRelativePath(input.dir, { allowEmpty: true });
+    const cleanName = normalizeNasRelativePath(input.name, { allowEmpty: false });
+    if (cleanName.includes('/')) throw invalid('上传文件名不能包含路径分隔符。');
+    const relTarget = cleanDir ? `${cleanDir}/${cleanName}` : cleanName;
+
+    const { absPath, parentReal } = await this.resolveSafePathInSpace(space, spaceRootReal, relTarget, {
+      allowRoot: false,
+      forCreate: true,
+    });
+    const existing = await fsp.lstat(absPath).catch(() => null);
+    if (existing && (existing.isSymbolicLink() || existing.isDirectory())) {
+      throw forbidden('目标路径已存在同名目录或符号链接，禁止覆盖。');
+    }
+
+    const now = this.clock.now();
+    const relTargetKey = normPathKey(relTarget);
+
+    // 遍历当前用户同空间同目标路径的历史会话：匹配同版本则同步加锁核验断点续传，不同版本则清理旧 .part
+    const sameTargetSessions: ChunkedUploadSession[] = [];
+    for (const s of this.uploadSessions.values()) {
+      if (s.userId === user.id && s.spaceId === space.id && normPathKey(s.relTarget) === relTargetKey) {
+        sameTargetSessions.push(s);
+      }
+    }
+    for (const s of sameTargetSessions) {
+      const canMatchResume =
+        lastModified !== null && s.totalSize === totalSize && s.lastModified === lastModified && s.parentReal === parentReal;
+      if (canMatchResume) {
+        if (s.busy || s.aborted) {
+          throw conflict('该文件正在上传中，请稍候或先取消当前上传后再续传。');
+        }
+        // 在任何 await 之前同步加锁，杜绝续传 lstat 窗口与 chunk/abort 竞态
+        s.busy = true;
+        let partStat: fs.Stats | null = null;
+        try {
+          partStat = await fsp.lstat(s.tmpPath).catch(() => null);
+          if (
+            !s.aborted &&
+            this.uploadSessions.get(s.uploadId) === s &&
+            partStat &&
+            !partStat.isSymbolicLink() &&
+            partStat.isFile() &&
+            partStat.size === s.uploadedBytes
+          ) {
+            s.updatedAt = now;
+            s.expiresAt = now + UPLOAD_SESSION_TTL_MS;
+            return {
+              uploadId: s.uploadId,
+              spaceId: s.spaceId,
+              relativePath: s.relTarget,
+              totalSize: s.totalSize,
+              chunkSize: s.chunkSize,
+              uploadedBytes: s.uploadedBytes,
+              resumed: s.uploadedBytes > 0,
+              expiresAt: s.expiresAt,
+            };
+          }
+          // 磁盘 .part 缺失或不一致则作废旧会话并清理
+          if (!s.aborted) {
+            this.uploadSessions.delete(s.uploadId);
+            await fsp.unlink(s.tmpPath).catch(() => {});
+          }
+        } finally {
+          s.busy = false;
+        }
+      } else if (!s.busy && !s.aborted) {
+        // 同用户上传同路径新版本（或未传 lastModified）时，顺手清理旧未完成会话释放配额与磁盘
+        this.uploadSessions.delete(s.uploadId);
+        await fsp.unlink(s.tmpPath).catch(() => {});
+      }
+    }
+
+    // 同步校验并原子预占单用户/全局活跃会话配额，彻底封死并发 init 绕过限制
+    let userCount = 0;
+    for (const s of this.uploadSessions.values()) {
+      if (s.userId === user.id) userCount += 1;
+    }
+    const pendingUser = this.pendingInitByUser.get(user.id) ?? 0;
+    if (
+      userCount + pendingUser >= MAX_UPLOAD_SESSIONS_PER_USER ||
+      this.uploadSessions.size + this.pendingInitGlobal >= MAX_UPLOAD_SESSIONS_GLOBAL
+    ) {
+      throw conflict('当前未完成的分片上传任务过多，请先完成或取消现有上传。');
+    }
+
+    this.pendingInitByUser.set(user.id, pendingUser + 1);
+    this.pendingInitGlobal += 1;
+    const uploadId = crypto.randomBytes(16).toString('hex');
+    const tmpPath = path.join(parentReal, `${UPLOAD_TMP_PREFIX}${uploadId}.part`);
+    try {
+      // 使用 O_CREAT | O_EXCL | O_NOFOLLOW 独占创建临时文件，杜绝软链覆写与竞态
+      const createFlags = fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL | (fs.constants.O_NOFOLLOW ?? 0);
+      const fh = await fsp.open(tmpPath, createFlags, 0o644);
+      await fh.close();
+
+      const session: ChunkedUploadSession = {
+        uploadId,
+        userId: user.id,
+        spaceId: space.id,
+        relTarget,
+        absPath,
+        parentReal,
+        tmpPath,
+        totalSize,
+        chunkSize: reqChunk,
+        uploadedBytes: 0,
+        lastModified,
+        busy: false,
+        aborted: false,
+        activeStream: null,
+        createdAt: now,
+        updatedAt: now,
+        expiresAt: now + UPLOAD_SESSION_TTL_MS,
+      };
+      this.uploadSessions.set(uploadId, session);
+
+      return {
+        uploadId,
+        spaceId: space.id,
+        relativePath: relTarget,
+        totalSize,
+        chunkSize: reqChunk,
+        uploadedBytes: 0,
+        resumed: false,
+        expiresAt: session.expiresAt,
+      };
+    } catch (e) {
+      await fsp.unlink(tmpPath).catch(() => {});
+      throw e;
+    } finally {
+      const cur = (this.pendingInitByUser.get(user.id) ?? 1) - 1;
+      if (cur <= 0) this.pendingInitByUser.delete(user.id);
+      else this.pendingInitByUser.set(user.id, cur);
+      this.pendingInitGlobal = Math.max(0, this.pendingInitGlobal - 1);
+    }
+  }
+
+  /** 顺序流式追加单个分片（同步前置加锁 + 实时权限与哨兵校验 + offset 对齐与断流回滚） */
+  async appendUploadChunk(
+    user: UserRow,
+    spaceId: number,
+    uploadId: string,
+    offset: number,
+    stream: Readable,
+  ): Promise<NasUploadChunkResponseDto> {
+    const session = this.requireOwnedUploadSession(user, spaceId, uploadId);
+    if (!Number.isSafeInteger(offset) || offset < 0) {
+      throw invalid('分片偏移量 offset 必须为非负整数。');
+    }
+    if (session.busy || session.aborted) {
+      throw conflict('该上传会话正在写入前一片数据或已取消，请等待单片完成后再继续。');
+    }
+
+    // 同步在第一个 await 之前加锁，彻底杜绝并发分片竞争与取消窗口竞态
+    session.busy = true;
+    session.activeStream = stream;
+    let fh: fsp.FileHandle | null = null;
+    try {
+      // 每次写入分片前实时复核空间写权限与挂载卷哨兵在线状态，防止中途撤权或 SMB 脱挂
+      const space = this.getSpace(spaceId);
+      if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
+      this.assertAuthorizedActor({ kind: 'user', user }, space, true);
+      const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
+      if (session.aborted) {
+        throw invalid('上传已被用户取消。');
+      }
+
+      if (offset !== session.uploadedBytes) {
+        throw conflict(`分片偏移量不匹配（服务端已接收 ${session.uploadedBytes} 字节，收到 offset=${offset}），请重新查询进度续传。`);
+      }
+      const remaining = session.totalSize - offset;
+      if (remaining <= 0) {
+        throw invalid('该上传会话已接收全部字节，请直接调用完成接口。');
+      }
+      const maxChunkAllowed = Math.min(session.chunkSize, remaining, this.config.nasMaxUploadBytes - offset);
+
+      const verifiedParent = await fsp.realpath(session.parentReal);
+      if (!isWithinOrEqual(verifiedParent, spaceRootReal)) {
+        throw forbidden('目标父目录越界，已拒绝写入。');
+      }
+      if (session.aborted) {
+        throw invalid('上传已被用户取消。');
+      }
+
+      const openFlags = fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      try {
+        fh = await fsp.open(session.tmpPath, openFlags);
+      } catch (e: unknown) {
+        if (e && typeof e === 'object' && 'code' in e && (e as { code?: string }).code === 'ELOOP') {
+          throw forbidden('临时上传文件非法（符号链接），已中止写入。');
+        }
+        throw nasNotFound('临时上传文件已丢失，请重新发起上传。');
+      }
+      const st = await fh.stat();
+      if (!st.isFile() || st.size !== offset) {
+        throw conflict('临时上传文件大小与服务端记录不一致，请取消并重新上传。');
+      }
+
+      let chunkBytes = 0;
+      let writePos = offset;
+      for await (const raw of stream) {
+        if (session.aborted) {
+          stream.pause();
+          throw invalid('上传已被用户取消。');
+        }
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (buf.length === 0) continue;
+        chunkBytes += buf.length;
+        if (chunkBytes > maxChunkAllowed) {
+          stream.pause();
+          throw payloadTooLarge('分片体积超出允许上限或文件总大小限制。');
+        }
+        let written = 0;
+        while (written < buf.length) {
+          const r = await fh.write(buf, written, buf.length - written, writePos);
+          written += r.bytesWritten;
+          writePos += r.bytesWritten;
+        }
+      }
+
+      if (session.aborted) {
+        throw invalid('上传已被用户取消。');
+      }
+      // 检测 HTTP 请求流是否被客户端中途提前中断
+      if ('complete' in stream && (stream as { complete?: boolean }).complete === false) {
+        throw invalid('分片上传连接已提前中断。');
+      }
+      if (chunkBytes === 0) {
+        throw invalid('分片内容不能为空。');
+      }
+
+      const now = this.clock.now();
+      session.uploadedBytes = offset + chunkBytes;
+      session.updatedAt = now;
+      session.expiresAt = now + UPLOAD_SESSION_TTL_MS;
+      return {
+        uploadId: session.uploadId,
+        uploadedBytes: session.uploadedBytes,
+        totalSize: session.totalSize,
+      };
+    } catch (e) {
+      // 任何中断或超限均截断回滚到本片起始偏移，确保下次重试同一分片无缝衔接
+      if (fh && !session.aborted) {
+        await fh.truncate(offset).catch(() => {});
+      }
+      throw e;
+    } finally {
+      if (fh) {
+        await fh.close().catch(() => {});
+      }
+      session.activeStream = null;
+      session.busy = false;
+      if (session.aborted) {
+        await fsp.unlink(session.tmpPath).catch(() => {});
+      }
+    }
+  }
+
+  /** 校验全量字节一致后，将分片临时文件原子 rename 为最终文件并记录审计日志 */
+  async completeChunkedUpload(
+    user: UserRow,
+    spaceId: number,
+    uploadId: string,
+  ): Promise<NasUploadCompleteResponseDto> {
+    const session = this.requireOwnedUploadSession(user, spaceId, uploadId);
+    if (session.busy || session.aborted) {
+      throw conflict('仍有分片正在写入中或会话已取消，请稍候再完成上传。');
+    }
+
+    // 同步前置加锁，覆盖 resolveActiveSpaceRoot 等所有异步 I/O 窗口
+    session.busy = true;
+    let space: NasSpaceRow;
+    try {
+      const found = this.getSpace(spaceId);
+      if (!found) throw nasNotFound('NAS 空间不存在或无权访问。');
+      space = found;
+      this.assertAuthorizedActor({ kind: 'user', user }, space, true);
+      const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
+      if (session.aborted) {
+        throw invalid('上传已被用户取消。');
+      }
+
+      if (session.uploadedBytes !== session.totalSize) {
+        throw invalid(`文件尚未传输完整（已接收 ${session.uploadedBytes} / ${session.totalSize} 字节）。`);
+      }
+
+      const verifiedParent = await fsp.realpath(session.parentReal);
+      if (!isWithinOrEqual(verifiedParent, spaceRootReal)) {
+        throw forbidden('父目录校验越界。');
+      }
+      const partStat = await fsp.lstat(session.tmpPath).catch(() => null);
+      if (!partStat || partStat.isSymbolicLink() || !partStat.isFile()) {
+        throw nasNotFound('临时上传文件丢失或非法，请重新上传。');
+      }
+      if (partStat.size !== session.totalSize) {
+        throw invalid('磁盘临时文件大小与预期不符，请重新上传。');
+      }
+      const postTarget = await fsp.lstat(session.absPath).catch(() => null);
+      if (postTarget && (postTarget.isSymbolicLink() || postTarget.isDirectory())) {
+        throw forbidden('目标已被替换为目录或符号链接，禁止覆盖。');
+      }
+      if (session.aborted) {
+        throw invalid('上传已被用户取消。');
+      }
+
+      await fsp.rename(session.tmpPath, session.absPath);
+      this.uploadSessions.delete(session.uploadId);
+    } finally {
+      session.busy = false;
+      if (session.aborted) {
+        await fsp.unlink(session.tmpPath).catch(() => {});
+      }
+    }
+
+    this.audit.record({
+      actor: userRowToActor(user),
+      action: 'nas.file.upload',
+      targetType: 'nas_file',
+      targetId: `${space.slug}:${session.relTarget}`,
+      departmentId: space.department_id,
+      nasSpaceId: space.id,
+      after: { spaceId: space.id, relativePath: session.relTarget, sizeBytes: session.totalSize, chunked: true },
+      detail: `分片上传文件至 NAS 空间「${space.name}/${session.relTarget}」（${session.totalSize} 字节）`,
+    });
+    this.audit.emitChanged({ actorUserId: user.id, departmentId: space.department_id, nasSpaceId: space.id });
+    return { relativePath: session.relTarget, sizeBytes: session.totalSize };
+  }
+
+  /** 主动取消分片上传并立即清理临时 .part 文件（支持主动唤醒销毁挂起的半开请求流） */
+  async abortChunkedUpload(user: UserRow, spaceId: number, uploadId: string): Promise<{ ok: true }> {
+    const session = this.requireOwnedUploadSession(user, spaceId, uploadId);
+    session.aborted = true;
+    this.uploadSessions.delete(session.uploadId);
+    if (session.busy) {
+      session.activeStream?.destroy(new Error('上传已被用户取消'));
+    } else {
+      await fsp.unlink(session.tmpPath).catch(() => {});
+    }
+    return { ok: true };
+  }
+
   async createDirectory(user: UserRow, spaceId: number, parentRel: string | undefined, dirName: string): Promise<{ relativePath: string }> {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, true);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
 
@@ -2436,7 +2888,7 @@ export class NasService {
     newName: string,
   ): Promise<{ relativePath: string }> {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, true);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
 
@@ -2471,7 +2923,7 @@ export class NasService {
 
   async deleteEntry(user: UserRow, spaceId: number, rawRelPath: string): Promise<{ ok: true }> {
     const space = this.getSpace(spaceId);
-    if (!space) throw notFound('NAS 空间不存在。');
+    if (!space) throw nasNotFound('NAS 空间不存在或无权访问。');
     this.assertAuthorizedActor({ kind: 'user', user }, space, true);
     const { spaceRootReal } = await this.resolveActiveSpaceRoot(space);
 
@@ -2481,8 +2933,22 @@ export class NasService {
     const st = await fsp.lstat(absPath);
     if (st.isSymbolicLink()) throw forbidden('禁止删除符号链接目标。');
     if (st.isDirectory()) {
+      await this.cleanupExpiredUploadSessions();
       const items = await fsp.readdir(absPath);
-      if (items.some((n) => n.toLowerCase().startsWith(UPLOAD_TMP_PREFIX))) {
+      const activeTmpPaths = new Set(Array.from(this.uploadSessions.values(), (s) => normPathKey(s.tmpPath)));
+      const now = this.clock.now();
+      for (const n of items) {
+        if (!n.toLowerCase().startsWith(UPLOAD_TMP_PREFIX)) continue;
+        const fullTmp = path.join(absPath, n);
+        if (activeTmpPaths.has(normPathKey(fullTmp))) {
+          throw conflict('该目录下有文件正在上传中，请等待上传完成后再试。');
+        }
+        const tmpSt = await fsp.lstat(fullTmp).catch(() => null);
+        // 超过 TTL 且不在活跃会话表中的历史重启遗留孤儿 .part 允许惰性清理
+        if (tmpSt && !tmpSt.isSymbolicLink() && tmpSt.isFile() && now - tmpSt.mtimeMs > UPLOAD_SESSION_TTL_MS) {
+          await fsp.unlink(fullTmp).catch(() => {});
+          continue;
+        }
         throw conflict('该目录下有文件正在上传中，请等待上传完成后再试。');
       }
       const realItems = items.filter((n) => !isIgnoredEntryName(n));

@@ -133,7 +133,7 @@ export function NasAdminPage({
   const [editingMount, setEditingMount] = useState<NasMountDto | null>(null);
   const [mName, setMName] = useState('');
   const [mProtocol, setMProtocol] = useState<NasProtocol>('smb');
-  const [mRootPath, setMRootPath] = useState('/mnt/nas/ds1019');
+  const [mRootPath, setMRootPath] = useState('/mnt/synology');
   const [mNasHost, setMNasHost] = useState('192.168.110.49');
   const [mShareName, setMShareName] = useState('');
   const [mBusy, setMBusy] = useState(false);
@@ -301,7 +301,7 @@ export function NasAdminPage({
     setEditingMount(null);
     setMName('');
     setMProtocol('smb');
-    setMRootPath(status?.allowedRoots[0] ? `${status.allowedRoots[0].replace(/\/+$/, '')}/ds1019` : '/mnt/nas/ds1019');
+    setMRootPath(status?.allowedRoots[0] || '/mnt/synology');
     setMNasHost('192.168.110.49');
     setMShareName('');
     setMountModalOpen(true);
@@ -1243,7 +1243,7 @@ export function NasAdminPage({
               <Field label="宿主机挂载路径" hint="必须为绝对路径">
                 <input
                   className="oa-input oa-mono"
-                  placeholder="/mnt/nas/ds1019"
+                  placeholder="/mnt/synology"
                   value={mRootPath}
                   onChange={(e) => setMRootPath(e.target.value)}
                   required

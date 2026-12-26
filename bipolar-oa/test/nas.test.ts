@@ -735,4 +735,284 @@ describe('NAS 文件权限网关（安全隔离、四维权限、流式上传与
       env.close();
     }
   });
+
+  it('大文件分片断点续传：50GB 配置上限、多分片续传、跨用户防劫持、错序/超限回滚、中途撤权拦截与取消清理', async () => {
+    // 1. 校验 50GB 上限配置可正常解析，超 50GB 被拒绝
+    const cfg50g = loadConfig({
+      ADMIN_PASSWORD: 'AdminPass#2026',
+      NAS_ALLOWED_ROOTS: nasRoot,
+      NAS_MAX_UPLOAD_MB: '51200',
+    });
+    expect(cfg50g.nasMaxUploadBytes).toBe(51200 * 1024 * 1024);
+    expect(() =>
+      loadConfig({
+        ADMIN_PASSWORD: 'AdminPass#2026',
+        NAS_ALLOWED_ROOTS: nasRoot,
+        NAS_MAX_UPLOAD_MB: '51201',
+      }),
+    ).toThrow(/NAS_MAX_UPLOAD_MB/);
+
+    const maxBytes = 200 * 1024;
+    const chunkSize = 64 * 1024;
+    srv = await startHttpTestServer({ nasAllowedRoots: [nasRoot], nasMaxUploadBytes: maxBytes });
+    const { service, adminUser } = srv.env;
+
+    const designDept = service.org.createDepartment(adminUser, { name: '设计部' });
+    const emp1Created = await service.org.createUser(adminUser, {
+      username: 'designer_a',
+      displayName: '设计师A',
+      role: 'employee',
+    });
+    const emp1 = activateTestUser(srv.env, emp1Created.user.id, 'PassA#2026');
+    service.org.assignMembership(adminUser, { userId: emp1.id, departmentId: designDept.id, positionTitle: '设计师' });
+
+    const emp2Created = await service.org.createUser(adminUser, {
+      username: 'designer_b',
+      displayName: '设计师B',
+      role: 'employee',
+    });
+    const emp2 = activateTestUser(srv.env, emp2Created.user.id, 'PassB#2026');
+    service.org.assignMembership(adminUser, { userId: emp2.id, departmentId: designDept.id, positionTitle: '设计师' });
+
+    const mount = await service.nas.createMount(adminUser, { name: '主卷', rootPath: nasRoot, protocol: 'local' });
+    const sp = await service.nas.createSpace(adminUser, {
+      mountId: mount.id,
+      slug: 'design',
+      name: '设计资料',
+      relativePath: 'design',
+      spaceType: 'department',
+      departmentId: designDept.id,
+      defaultAccess: 'rw',
+    });
+
+    const clientA = new CookieClient(srv.baseUrl);
+    await clientA.login('designer_a', 'PassA#2026');
+    const clientB = new CookieClient(srv.baseUrl);
+    await clientB.login('designer_b', 'PassB#2026');
+
+    const putChunk = async (client: CookieClient, uploadId: string, offset: number, buf: Buffer) =>
+      fetch(`${srv!.baseUrl}/api/nas/spaces/${sp.id}/uploads/${uploadId}/chunk?offset=${offset}`, {
+        method: 'PUT',
+        headers: {
+          Cookie: client.cookie,
+          Origin: srv!.baseUrl,
+          'Content-Type': 'application/octet-stream',
+        },
+        body: new Uint8Array(buf),
+      });
+
+    // 2. 超出 maxUploadBytes 的 init 直接返回 413 且不创建 .part
+    const tooBigInit = await clientA.req('POST', `/api/nas/spaces/${sp.id}/uploads/init`, {
+      dir: '',
+      name: 'huge.psd',
+      totalSize: maxBytes + 1,
+      lastModified: 1700000000000,
+      chunkSize,
+    });
+    expect(tooBigInit.status).toBe(413);
+    expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(0);
+
+    // 3. 构造 150KB 测试文件，按 64KB + 64KB + 22KB 分三片上传并测试断点续传
+    const payload = Buffer.alloc(150 * 1024);
+    for (let i = 0; i < payload.length; i += 1) payload[i] = i % 251;
+    const lm = 1735000000123;
+
+    const init1 = await clientA.req<{ uploadId: string; uploadedBytes: number; resumed: boolean }>(
+      'POST',
+      `/api/nas/spaces/${sp.id}/uploads/init`,
+      { dir: '', name: 'autumn-pack.bin', totalSize: payload.length, lastModified: lm, chunkSize },
+    );
+    expect(init1.status).toBe(201);
+    expect(init1.data.uploadedBytes).toBe(0);
+    expect(init1.data.resumed).toBe(false);
+    const uploadId = init1.data.uploadId;
+
+    // 写入第 1 片（0..64KB）
+    const c1 = await putChunk(clientA, uploadId, 0, payload.subarray(0, chunkSize));
+    expect(c1.status).toBe(200);
+
+    // 跨用户会话劫持拦截：同部门的 B 无法读写/完成/取消 A 的上传会话
+    const hijackChunk = await putChunk(clientB, uploadId, chunkSize, payload.subarray(chunkSize, chunkSize * 2));
+    expect(hijackChunk.status).toBe(404);
+    const hijackAbort = await clientB.req('DELETE', `/api/nas/spaces/${sp.id}/uploads/${uploadId}`);
+    expect(hijackAbort.status).toBe(404);
+
+    // 错序偏移拦截返回 409
+    const badOffset = await putChunk(clientA, uploadId, 0, payload.subarray(0, 1024));
+    expect(badOffset.status).toBe(409);
+
+    // 单片超限返回 413 且自动截断回滚到 64KB，不破坏后续续传
+    const overChunk = await putChunk(clientA, uploadId, chunkSize, Buffer.alloc(chunkSize + 1024, 0x55));
+    expect(overChunk.status).toBe(413);
+
+    // 模拟中断后重新选择同一文件：init 自动命中断点续传并返回 uploadedBytes = 64KB
+    const initResume = await clientA.req<{ uploadId: string; uploadedBytes: number; resumed: boolean }>(
+      'POST',
+      `/api/nas/spaces/${sp.id}/uploads/init`,
+      { dir: '', name: 'autumn-pack.bin', totalSize: payload.length, lastModified: lm, chunkSize },
+    );
+    expect(initResume.status).toBe(201);
+    expect(initResume.data.uploadId).toBe(uploadId);
+    expect(initResume.data.resumed).toBe(true);
+    expect(initResume.data.uploadedBytes).toBe(chunkSize);
+
+    // 继续传第 2 片和第 3 片并完成原子落盘
+    const c2 = await putChunk(clientA, uploadId, chunkSize, payload.subarray(chunkSize, chunkSize * 2));
+    expect(c2.status).toBe(200);
+    const c3 = await putChunk(clientA, uploadId, chunkSize * 2, payload.subarray(chunkSize * 2));
+    expect(c3.status).toBe(200);
+
+    const comp = await clientA.req<{ relativePath: string; sizeBytes: number }>(
+      'POST',
+      `/api/nas/spaces/${sp.id}/uploads/${uploadId}/complete`,
+      {},
+    );
+    expect(comp.status).toBe(201);
+    expect(comp.data.relativePath).toBe('autumn-pack.bin');
+    expect(comp.data.sizeBytes).toBe(payload.length);
+
+    const saved = fs.readFileSync(path.join(nasRoot, 'design', 'autumn-pack.bin'));
+    expect(saved.equals(payload)).toBe(true);
+    expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(0);
+
+    // 4. 0 字节文件分片闭环
+    const zeroInit = await clientA.req<{ uploadId: string }>('POST', `/api/nas/spaces/${sp.id}/uploads/init`, {
+      dir: '',
+      name: 'empty.txt',
+      totalSize: 0,
+      chunkSize,
+    });
+    expect(zeroInit.status).toBe(201);
+    const zeroComp = await clientA.req<{ sizeBytes: number }>(
+      'POST',
+      `/api/nas/spaces/${sp.id}/uploads/${zeroInit.data.uploadId}/complete`,
+      {},
+    );
+    expect(zeroComp.status).toBe(201);
+    expect(zeroComp.data.sizeBytes).toBe(0);
+
+    // 5. 主动取消与中途撤权拦截
+    const cancelInit = await clientA.req<{ uploadId: string }>('POST', `/api/nas/spaces/${sp.id}/uploads/init`, {
+      dir: '',
+      name: 'to-cancel.bin',
+      totalSize: chunkSize * 2,
+      chunkSize,
+    });
+    expect(cancelInit.status).toBe(201);
+    const cc1 = await putChunk(clientA, cancelInit.data.uploadId, 0, payload.subarray(0, chunkSize));
+    expect(cc1.status).toBe(200);
+
+    // 中途把 A 加入拒绝名单 -> 再传第 2 片立刻被 403 拦截
+    const deny = service.nas.createDeny(adminUser, { spaceId: sp.id, subjectType: 'user', subjectId: emp1.id, reason: '测试撤权' });
+    const deniedC2 = await putChunk(clientA, cancelInit.data.uploadId, chunkSize, payload.subarray(chunkSize, chunkSize * 2));
+    expect(deniedC2.status).toBe(403);
+
+    // 解除拒绝后主动取消，验证 .part 立即被清理
+    service.nas.liftDeny(adminUser, deny.id);
+    const abortRes = await clientA.req('DELETE', `/api/nas/spaces/${sp.id}/uploads/${cancelInit.data.uploadId}`);
+    expect(abortRes.status).toBe(200);
+    expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(0);
+
+    // 6. 验证 NAS MCP 不存在空间与敏感空间的提示语已指向 nas_list_spaces 且保持同形防枚举
+    const memA = service.policy.listActiveMemberships(emp1.id)[0];
+    const agA = service.agents.createAgent(emp1, { membershipId: memA.id, name: '设计小助' });
+    const tokA = service.agents.issueToken(emp1, agA.id, { label: 'test-mcp' });
+    await service.nas.createSpace(adminUser, {
+      mountId: mount.id,
+      slug: 'top-secret',
+      name: '机密目录',
+      relativePath: 'top-secret',
+      spaceType: 'shared',
+      isSensitive: true,
+    });
+    const mNotExist = await mcpCall(srv.baseUrl, tokA.token, 'tools/call', {
+      name: 'nas_list_files',
+      arguments: { space: 'no-such-space' },
+    });
+    const mSecret = await mcpCall(srv.baseUrl, tokA.token, 'tools/call', {
+      name: 'nas_list_files',
+      arguments: { space: 'top-secret' },
+    });
+    expect(mNotExist.isError).toBe(true);
+    expect(mSecret.isError).toBe(true);
+    expect(mNotExist.text).toBe(mSecret.text);
+    expect(mNotExist.text).toContain('nas_list_spaces');
+
+    // 7. R1 回归（P1-1）：普通员工请求 8 个 REST 入口时，敏感空间与不存在空间返回完全同形 404（error + advice 一致）
+    const spSecretRow = service.nas.getSpaceBySlug('top-secret')!;
+    const missingId = 999999;
+    const compare404 = async (method: string, suffix: string, body?: unknown, rawBinary = false) => {
+      const callOne = async (sid: number) => {
+        if (rawBinary) {
+          const r = await fetch(`${srv!.baseUrl}/api/nas/spaces/${sid}${suffix}`, {
+            method,
+            headers: { Cookie: clientA.cookie, Origin: srv!.baseUrl, 'Content-Type': 'application/octet-stream' },
+            body: 'abc',
+          });
+          return { status: r.status, json: await r.json() };
+        }
+        const r = await clientA.req(method, `/api/nas/spaces/${sid}${suffix}`, body);
+        return { status: r.status, json: r.data };
+      };
+      const [a, b] = await Promise.all([callOne(spSecretRow.id), callOne(missingId)]);
+      expect(a.status).toBe(404);
+      expect(b.status).toBe(404);
+      expect(a.json).toEqual(b.json);
+    };
+    await compare404('GET', '/preview?path=a.txt');
+    await compare404('GET', '/download?path=a.txt');
+    await compare404('POST', '/upload?dir=&name=a.txt', undefined, true);
+    await compare404('POST', '/mkdir', { dir: '', name: 'sub' });
+    await compare404('POST', '/rename', { path: 'a.txt', newName: 'b.txt' });
+    await compare404('DELETE', '/entry?path=a.txt');
+    await compare404('GET', '/grants');
+    await compare404('GET', '/denies');
+
+    // 8. R1 回归（P1-2 & P2-1）：并发 PUT /chunk 前置锁防竞争、同路径新版本清旧 .part、并发 init 严格守住 16 会话配额
+    const raceInit = await clientA.req<{ uploadId: string }>('POST', `/api/nas/spaces/${sp.id}/uploads/init`, {
+      dir: '',
+      name: 'race.bin',
+      totalSize: chunkSize * 2,
+      lastModified: 1735000001000,
+      chunkSize,
+    });
+    expect(raceInit.status).toBe(201);
+    const [r1, r2] = await Promise.all([
+      putChunk(clientA, raceInit.data.uploadId, 0, payload.subarray(0, chunkSize)),
+      putChunk(clientA, raceInit.data.uploadId, 0, payload.subarray(0, chunkSize)),
+    ]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 409]);
+
+    // 同路径换新版本（不同 lastModified）自动清理旧会话与旧 .part
+    const newVerInit = await clientA.req<{ uploadId: string; resumed: boolean }>(
+      'POST',
+      `/api/nas/spaces/${sp.id}/uploads/init`,
+      { dir: '', name: 'race.bin', totalSize: chunkSize, lastModified: 1735000009999, chunkSize },
+    );
+    expect(newVerInit.status).toBe(201);
+    expect(newVerInit.data.resumed).toBe(false);
+    expect(newVerInit.data.uploadId).not.toBe(raceInit.data.uploadId);
+    expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(1);
+    await clientA.req('DELETE', `/api/nas/spaces/${sp.id}/uploads/${newVerInit.data.uploadId}`);
+
+    // 并发 20 个不同文件的 init 请求，单用户配额严格锁定 16 个
+    const burst = await Promise.all(
+      Array.from({ length: 20 }, (_, idx) =>
+        clientA.req<{ uploadId?: string }>('POST', `/api/nas/spaces/${sp.id}/uploads/init`, {
+          dir: '',
+          name: `burst-${idx}.bin`,
+          totalSize: chunkSize,
+          chunkSize,
+        }),
+      ),
+    );
+    const okBurst = burst.filter((r) => r.status === 201);
+    const rejBurst = burst.filter((r) => r.status === 409);
+    expect(okBurst.length).toBe(16);
+    expect(rejBurst.length).toBe(4);
+    for (const r of okBurst) {
+      await clientA.req('DELETE', `/api/nas/spaces/${sp.id}/uploads/${r.data.uploadId}`);
+    }
+    expect(fs.readdirSync(path.join(nasRoot, 'design')).filter((n) => n.startsWith('.oa-upload-')).length).toBe(0);
+  });
 });

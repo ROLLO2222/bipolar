@@ -88,13 +88,14 @@
    ```env
    # 宿主机允许作为 NAS 挂载卷的白名单根目录（Fail-Closed：未配置则默认关闭）
    NAS_ALLOWED_ROOTS=/mnt/synology
-   # 网页单文件上传上限（MB，默认 100）
-   NAS_MAX_UPLOAD_MB=100
+   # 网页单文件上传上限（MB，默认 100，最高 51200 即 50GB；大文件自动启用 32MB 分片断点续传）
+   NAS_MAX_UPLOAD_MB=20480
    # Agent MCP 单次读/写上限（KB）
    NAS_MAX_AGENT_READ_KB=256
    NAS_MAX_AGENT_WRITE_KB=1024
    ```
    - 若采用 **Docker Compose** 部署，请取消 `docker-compose.yml` 中 `/mnt/synology -> /nas`（含 `propagation: rslave`）的注释，并将 `.env` 设为 `NAS_ALLOWED_ROOTS=/nas`。
+   - 若前端通过 **Nginx** 等反向代理提供内网 HTTPS 访问，请确保配置 `client_max_body_size 128m;`（须大于 32 MB 单分片体积）与 `proxy_request_buffering off;`（流式直透大文件分片不落反代缓存）。
 2. **重启 Bipolar OA 服务**。
 3. **网页端动态配置目录层级与权限（零改代码）**：
    - 使用老板账号登录 Bipolar OA → 左侧「**组织与权限 → NAS 权限管理**」；

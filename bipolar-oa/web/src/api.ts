@@ -45,6 +45,9 @@ import type {
   NasSpaceType,
   NasStatusDto,
   NasTextPreviewDto,
+  NasUploadChunkResponseDto,
+  NasUploadCompleteResponseDto,
+  NasUploadInitResponseDto,
   OverviewDto,
   ProjectAccessMode,
   ProjectDenyDto,
@@ -76,20 +79,193 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
+export interface NasUploadProgress {
+  loadedBytes: number;
+  totalBytes: number;
+  percent: number;
+  speedBytesPerSec: number;
+  resumed: boolean;
+  chunked: boolean;
+}
+
+export interface NasUploadOptions {
+  onProgress?: (p: NasUploadProgress) => void;
+  signal?: AbortSignal;
+  chunkThresholdBytes?: number;
+  chunkSizeBytes?: number;
+  /** 主动 signal.abort() 时是否通知服务端清理 .part 临时分片（默认 true；网络故障不会触发清理） */
+  abortOnCancel?: boolean;
+  /** 取消时动态判定是否请求服务端清理 .part（优先级高于 abortOnCancel，可用于区分主动取消与切页卸载） */
+  shouldAbortServer?: () => boolean;
+}
+
+const DEFAULT_CHUNK_THRESHOLD_BYTES = 16 * 1024 * 1024;
+const DEFAULT_CHUNK_SIZE_BYTES = 32 * 1024 * 1024;
+const CHUNK_RETRY_DELAYS_MS = [800, 1600, 3200] as const;
+
+function createUploadAbortedError(): ApiError {
+  const err = new ApiError(0, '已取消上传', 'ABORTED');
+  err.name = 'AbortError';
+  return err;
+}
+
+export function isUploadAbortedError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  if (err.name === 'AbortError') return true;
+  return err instanceof ApiError && err.code === 'ABORTED';
+}
+
+function parseJsonSafe(text: string): any {
+  try {
+    return text ? JSON.parse(text) : null;
+  } catch {
+    return null;
+  }
+}
+
+function sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(createUploadAbortedError());
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      if (signal) signal.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      window.clearTimeout(timer);
+      if (signal) signal.removeEventListener('abort', onAbort);
+      reject(createUploadAbortedError());
+    };
+    if (signal) {
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
+  });
+}
+
+function isRetryableChunkError(err: unknown, signal?: AbortSignal): boolean {
+  if (signal?.aborted || isUploadAbortedError(err)) return false;
+  if (!(err instanceof ApiError)) return false;
+  // 仅对网络中断（status 0）或服务端 5xx 临时错误进行自动重试
+  return err.status === 0 || (err.status >= 500 && err.status < 600);
+}
+
+function xhrSendBinary<T>(opts: {
+  method: 'POST' | 'PUT';
+  url: string;
+  body: Blob;
+  signal?: AbortSignal;
+  onUploadProgress?: (loaded: number, total: number) => void;
+  fallbackError?: (status: number) => string;
+}): Promise<T> {
+  if (opts.signal?.aborted) {
+    return Promise.reject(createUploadAbortedError());
+  }
+  return new Promise<T>((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    let settled = false;
+
+    const cleanup = () => {
+      if (opts.signal) {
+        opts.signal.removeEventListener('abort', onAbort);
+      }
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const onAbort = () => {
+      xhr.abort();
+      fail(createUploadAbortedError());
+    };
+
+    xhr.open(opts.method, opts.url, true);
+    xhr.withCredentials = true;
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+
+    if (opts.onUploadProgress) {
+      xhr.upload.onprogress = (ev) => {
+        const total = ev.lengthComputable && ev.total > 0 ? ev.total : opts.body.size;
+        opts.onUploadProgress?.(ev.loaded, total);
+      };
+    }
+
+    xhr.onload = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const parsed = parseJsonSafe(xhr.responseText);
+      if (xhr.status >= 200 && xhr.status < 300) {
+        resolve(parsed as T);
+        return;
+      }
+      const fallback = opts.fallbackError
+        ? opts.fallbackError(xhr.status)
+        : xhr.status === 413
+          ? '文件体积超出服务端允许的单文件上传上限（413）。'
+          : `上传失败（HTTP ${xhr.status}）`;
+      reject(new ApiError(xhr.status, parsed?.error || fallback, parsed?.code, parsed?.advice));
+    };
+
+    xhr.onerror = () => {
+      fail(new ApiError(0, '网络连接中断，上传未完成。', 'NETWORK_ERROR'));
+    };
+
+    xhr.onabort = () => {
+      fail(createUploadAbortedError());
+    };
+
+    if (opts.signal) {
+      opts.signal.addEventListener('abort', onAbort, { once: true });
+    }
+    xhr.send(opts.body);
+  });
+}
+
+/** 创建上传速率平滑采样器（仅基于本次会话实际新传字节计算，避免断点续传虚高） */
+function createSpeedTracker(initialLoadedBytes: number) {
+  const startTime = performance.now();
+  let lastTime = startTime;
+  let lastLoaded = initialLoadedBytes;
+  let smoothedSpeed = 0;
+
+  return (currentLoadedBytes: number): number => {
+    const now = performance.now();
+    const dtSec = (now - lastTime) / 1000;
+    const deltaBytes = Math.max(0, currentLoadedBytes - lastLoaded);
+    if (dtSec >= 0.2 && deltaBytes > 0) {
+      const instant = deltaBytes / dtSec;
+      smoothedSpeed = smoothedSpeed > 0 ? smoothedSpeed * 0.65 + instant * 0.35 : instant;
+      lastTime = now;
+      lastLoaded = currentLoadedBytes;
+    } else if (smoothedSpeed <= 0) {
+      const totalElapsedSec = (now - startTime) / 1000;
+      const totalNewBytes = Math.max(0, currentLoadedBytes - initialLoadedBytes);
+      if (totalElapsedSec > 0.1 && totalNewBytes > 0) {
+        smoothedSpeed = totalNewBytes / totalElapsedSec;
+      }
+    }
+    return smoothedSpeed;
+  };
+}
+
+function calcPercent(loaded: number, total: number): number {
+  if (total <= 0) return 100;
+  return Math.max(0, Math.min(100, Math.round((loaded / total) * 1000) / 10));
+}
+
+async function request<T>(method: string, path: string, body?: unknown, signal?: AbortSignal): Promise<T> {
   const res = await fetch(path, {
     method,
     credentials: 'same-origin',
     headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
     body: body !== undefined ? JSON.stringify(body) : undefined,
+    signal,
   });
   const text = await res.text();
-  let parsed: any = null;
-  try {
-    parsed = text ? JSON.parse(text) : null;
-  } catch {
-    parsed = null;
-  }
+  const parsed = parseJsonSafe(text);
   if (!res.ok) {
     throw new ApiError(res.status, parsed?.error || `请求失败（HTTP ${res.status}）`, parsed?.code, parsed?.advice);
   }
@@ -465,30 +641,205 @@ export const api = {
       | { mode: 'text'; preview: NasTextPreviewDto }
       | { mode: 'binary'; name: string; relativePath: string; sizeBytes: number; extension: string }
     >('GET', `/api/nas/spaces/${spaceId}/preview?path=${encodeURIComponent(relPath)}`),
-  nasUploadFile: async (spaceId: number, dir: string, file: File): Promise<{ relativePath: string; sizeBytes: number }> => {
-    const url = `/api/nas/spaces/${spaceId}/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}`;
-    const res = await fetch(url, {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/octet-stream' },
-      body: file,
-    });
-    const text = await res.text();
-    let parsed: { error?: string; code?: string; advice?: string; relativePath?: string; sizeBytes?: number } | null =
-      null;
+  nasInitUpload: (
+    spaceId: number,
+    input: { dir: string; name: string; totalSize: number; lastModified: number | null; chunkSize?: number },
+    signal?: AbortSignal,
+  ) => request<NasUploadInitResponseDto>('POST', `/api/nas/spaces/${spaceId}/uploads/init`, input, signal),
+  nasCompleteUpload: (spaceId: number, uploadId: string, signal?: AbortSignal) =>
+    request<NasUploadCompleteResponseDto>(
+      'POST',
+      `/api/nas/spaces/${spaceId}/uploads/${encodeURIComponent(uploadId)}/complete`,
+      {},
+      signal,
+    ),
+  nasAbortUpload: (spaceId: number, uploadId: string) =>
+    request<{ ok: true }>('DELETE', `/api/nas/spaces/${spaceId}/uploads/${encodeURIComponent(uploadId)}`),
+  nasUploadFile: async (
+    spaceId: number,
+    dir: string,
+    file: File,
+    opts?: NasUploadOptions,
+  ): Promise<NasUploadCompleteResponseDto> => {
+    const signal = opts?.signal;
+    const onProgress = opts?.onProgress;
+    const threshold = opts?.chunkThresholdBytes ?? DEFAULT_CHUNK_THRESHOLD_BYTES;
+    const abortOnCancel = opts?.abortOnCancel ?? true;
+
+    if (signal?.aborted) {
+      throw createUploadAbortedError();
+    }
+
+    // 小文件直传：使用 XHR 支持真实上传进度与取消
+    if (file.size <= threshold) {
+      const url = `/api/nas/spaces/${spaceId}/upload?dir=${encodeURIComponent(dir)}&name=${encodeURIComponent(file.name)}`;
+      const sampleSpeed = createSpeedTracker(0);
+      const result = await xhrSendBinary<NasUploadCompleteResponseDto>({
+        method: 'POST',
+        url,
+        body: file,
+        signal,
+        onUploadProgress: (loaded, total) => {
+          const safeTotal = file.size > 0 ? file.size : total;
+          const safeLoaded = Math.min(loaded, safeTotal);
+          onProgress?.({
+            loadedBytes: safeLoaded,
+            totalBytes: safeTotal,
+            percent: calcPercent(safeLoaded, safeTotal),
+            speedBytesPerSec: sampleSpeed(safeLoaded),
+            resumed: false,
+            chunked: false,
+          });
+        },
+      });
+      onProgress?.({
+        loadedBytes: file.size,
+        totalBytes: file.size,
+        percent: 100,
+        speedBytesPerSec: sampleSpeed(file.size),
+        resumed: false,
+        chunked: false,
+      });
+      return result;
+    }
+
+    // 大文件自动分片 + 断点续传 + 单片指数退避重试
+    const requestedChunkSize = opts?.chunkSizeBytes ?? DEFAULT_CHUNK_SIZE_BYTES;
+    const init = await api.nasInitUpload(
+      spaceId,
+      {
+        dir,
+        name: file.name,
+        totalSize: file.size,
+        lastModified: file.lastModified,
+        chunkSize: requestedChunkSize,
+      },
+      signal,
+    );
+
+    const { uploadId, chunkSize, resumed } = init;
+    let offset = init.uploadedBytes;
+    const sampleSpeed = createSpeedTracker(offset);
+
+    const cleanupOnAbort = async () => {
+      const shouldAbort = opts?.shouldAbortServer ? opts.shouldAbortServer() : abortOnCancel;
+      if (shouldAbort) {
+        await api.nasAbortUpload(spaceId, uploadId).catch(() => {});
+      }
+    };
+
     try {
-      parsed = text ? JSON.parse(text) : null;
-    } catch {
-      parsed = null;
+      if (signal?.aborted) {
+        await cleanupOnAbort();
+        throw createUploadAbortedError();
+      }
+
+      onProgress?.({
+        loadedBytes: offset,
+        totalBytes: file.size,
+        percent: calcPercent(offset, file.size),
+        speedBytesPerSec: 0,
+        resumed,
+        chunked: true,
+      });
+
+      while (offset < file.size) {
+        if (signal?.aborted) {
+          throw createUploadAbortedError();
+        }
+        const end = Math.min(offset + chunkSize, file.size);
+        const chunkBlob = file.slice(offset, end);
+        const chunkUrl = `/api/nas/spaces/${spaceId}/uploads/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`;
+        const chunkStartOffset = offset;
+
+        let chunkRes: NasUploadChunkResponseDto | null = null;
+        let lastErr: unknown = null;
+
+        for (let attempt = 0; attempt <= CHUNK_RETRY_DELAYS_MS.length; attempt += 1) {
+          try {
+            chunkRes = await xhrSendBinary<NasUploadChunkResponseDto>({
+              method: 'PUT',
+              url: chunkUrl,
+              body: chunkBlob,
+              signal,
+              onUploadProgress: (loaded) => {
+                const overall = Math.min(chunkStartOffset + loaded, file.size);
+                onProgress?.({
+                  loadedBytes: overall,
+                  totalBytes: file.size,
+                  percent: calcPercent(overall, file.size),
+                  speedBytesPerSec: sampleSpeed(overall),
+                  resumed,
+                  chunked: true,
+                });
+              },
+              fallbackError: (status) =>
+                status === 413
+                  ? '文件分片或总体积超出服务端允许上限（413）。'
+                  : `分片上传失败（HTTP ${status}）`,
+            });
+            break;
+          } catch (err) {
+            lastErr = err;
+            if (!isRetryableChunkError(err, signal) || attempt >= CHUNK_RETRY_DELAYS_MS.length) {
+              throw err;
+            }
+            // 回退到该片已确认的起始进度，短暂退避后自动重试
+            onProgress?.({
+              loadedBytes: chunkStartOffset,
+              totalBytes: file.size,
+              percent: calcPercent(chunkStartOffset, file.size),
+              speedBytesPerSec: 0,
+              resumed,
+              chunked: true,
+            });
+            await sleepWithAbort(CHUNK_RETRY_DELAYS_MS[attempt], signal);
+          }
+        }
+
+        if (!chunkRes) {
+          throw lastErr instanceof Error ? lastErr : new ApiError(0, '分片上传失败', 'NETWORK_ERROR');
+        }
+        if (
+          typeof chunkRes?.uploadedBytes !== 'number' ||
+          !Number.isFinite(chunkRes.uploadedBytes) ||
+          chunkRes.uploadedBytes <= chunkStartOffset ||
+          chunkRes.uploadedBytes > file.size
+        ) {
+          throw new ApiError(500, '服务端返回了异常的分片上传进度，已中止本次上传。');
+        }
+        offset = chunkRes.uploadedBytes;
+        onProgress?.({
+          loadedBytes: offset,
+          totalBytes: file.size,
+          percent: calcPercent(offset, file.size),
+          speedBytesPerSec: sampleSpeed(offset),
+          resumed,
+          chunked: true,
+        });
+      }
+
+      if (signal?.aborted) {
+        throw createUploadAbortedError();
+      }
+      const completed = await api.nasCompleteUpload(spaceId, uploadId, signal);
+      onProgress?.({
+        loadedBytes: file.size,
+        totalBytes: file.size,
+        percent: 100,
+        speedBytesPerSec: sampleSpeed(file.size),
+        resumed,
+        chunked: true,
+      });
+      return completed;
+    } catch (err) {
+      // 仅在用户主动取消时清理服务端 .part；网络异常保留 .part 以便重新选择同一文件自动续传
+      if (signal?.aborted || isUploadAbortedError(err)) {
+        await cleanupOnAbort();
+        throw createUploadAbortedError();
+      }
+      throw err;
     }
-    if (!res.ok) {
-      const fallback =
-        res.status === 413
-          ? '文件体积超出服务端允许的单文件上传上限（413）。'
-          : `上传失败（HTTP ${res.status}）`;
-      throw new ApiError(res.status, parsed?.error || fallback, parsed?.code, parsed?.advice);
-    }
-    return parsed as { relativePath: string; sizeBytes: number };
   },
   nasMkdir: (spaceId: number, dir: string, name: string) =>
     request<{ relativePath: string }>('POST', `/api/nas/spaces/${spaceId}/mkdir`, { dir, name }),

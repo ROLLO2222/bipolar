@@ -144,6 +144,9 @@ export function createApp(service: BipolarService, opts: CreateAppOptions = {}):
 
   // 5. 脱敏后台监听端点（/listen/:key，B5 绝不泄露话题标题）
   app.get('/listen/:key', async (req, res) => {
+    const listenTimeoutMs = Math.max(120_000, (service.config.waitMaxSeconds + 30) * 1000);
+    req.setTimeout(listenTimeoutMs);
+    res.setTimeout(listenTimeoutMs);
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
     const ac = new AbortController();
