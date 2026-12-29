@@ -20,6 +20,11 @@ const {
 } = require('electron');
 const path = require('node:path');
 const fs = require('node:fs');
+const crypto = require('node:crypto');
+const desktopInternalSecret = crypto.randomBytes(32).toString('hex');
+const uploadHandles = new Map();
+const downloads = new Map();
+const savedPaths = new Set();
 
 // 1. 单实例锁（P0-3）：防止员工重复双击启动两个连接器互相踢掉 OA listen_key
 const gotLock = app.requestSingleInstanceLock();
@@ -33,7 +38,7 @@ let tray = null;
 let serverInstance = null;
 let isQuitting = false;
 
-const APP_VERSION = app.getVersion() || '1.0.0';
+const APP_VERSION = app.getVersion() || '1.1.0';
 const ALLOWED_METHODS = new Set(['GET', 'POST', 'PUT', 'DELETE']);
 
 function buildCryptoAdapter() {
@@ -45,7 +50,7 @@ function buildCryptoAdapter() {
       decrypt: (b64) => safeStorage.decryptString(Buffer.from(String(b64), 'base64')),
     };
   } catch {
-    return null;
+    return { isAvailable: () => false };
   }
 }
 
@@ -147,7 +152,7 @@ function createWindow(url) {
     backgroundColor: '#EEF1F6',
     show: false,
     titleBarStyle: process.platform === 'darwin' ? 'hiddenInset' : 'default',
-    trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 16 } : undefined,
+    trafficLightPosition: process.platform === 'darwin' ? { x: 16, y: 13 } : undefined,
     webPreferences: {
       preload: path.join(__dirname, 'preload.cjs'),
       contextIsolation: true,
@@ -193,7 +198,114 @@ function createWindow(url) {
   void mainWindow.loadURL(url);
 }
 
+function safeFilename(filename) {
+  return path.win32.basename(String(filename || '')).replace(/[\\/:*?"<>|\x00-\x1f\x7f]/g, '')
+    .replace(/^[.\s]+|[.\s]+$/g, '') || 'download';
+}
+
+function rememberDownload(taskId, savedPath) {
+  if (downloads.size >= 512) {
+    const oldest = downloads.keys().next().value;
+    savedPaths.delete(downloads.get(oldest));
+    downloads.delete(oldest);
+  }
+  downloads.set(taskId, savedPath);
+  savedPaths.add(savedPath);
+}
+
+function registerAuthorizedUploadPaths(rawPaths, dataDir) {
+  const home = app.getPath('home');
+  const sensitive = ['.ssh', '.gnupg', '.aws', '.codex', '.claude', '.claude.json', '.npmrc', '.netrc', '.kube']
+    .map(name => path.join(home, name));
+  sensitive.push(dataDir);
+  const normalize = p => path.resolve(p).normalize('NFC').toLowerCase() + path.sep;
+  const blocked = sensitive.flatMap(p => [p, ...(fs.existsSync(p) ? [fs.realpathSync(p)] : [])]).map(normalize);
+  const now = Date.now();
+  for (const [key, item] of uploadHandles) if (item.expiresAt <= now) uploadHandles.delete(key);
+  if (!Array.isArray(rawPaths) || rawPaths.length > 256) throw new Error('一次最多选择 256 个文件');
+  const entries = rawPaths.map(p => {
+    try {
+      const st = fs.lstatSync(p);
+      if (!st.isFile() || st.isSymbolicLink()) throw new Error();
+      const realPath = fs.realpathSync(p);
+      for (const candidate of [normalize(p), normalize(realPath)]) {
+        if (blocked.some(root => root.startsWith(candidate) || candidate.startsWith(root))) throw new Error();
+      }
+      const { size, mtimeMs, dev, ino } = st;
+      return {
+        realPath, name: path.basename(p), sizeBytes: size, mtimeMs, expiresAt: now + 300_000,
+        identity: { dev, ino, size, mtimeMs }, accountEpoch: serverInstance.oaAccountStore.getEpoch(),
+      };
+    } catch {
+      throw new Error('只允许选择可读取的普通文件，不能上传目录、软链或凭据文件');
+    }
+  });
+  return entries.map(item => {
+    if (uploadHandles.size >= 256) uploadHandles.delete(uploadHandles.keys().next().value);
+    const fileToken = crypto.randomBytes(32).toString('hex');
+    uploadHandles.set(fileToken, item);
+    return { name: item.name, fileToken, sizeBytes: item.sizeBytes };
+  });
+}
+
+async function diskRequest(spaceId, operation, data) {
+  if (!/^[1-9]\d*$/.test(spaceId)) throw new Error('空间 ID 无效');
+  const res = await fetch(`${serverInstance.url}/api/internal/nas/spaces/${spaceId}/${operation}-disk`, {
+    method: 'POST', redirect: 'manual',
+    headers: {
+      'Content-Type': 'application/json', 'X-Connector-Secret': serverInstance.secret,
+      'X-Desktop-Internal-Secret': desktopInternalSecret,
+    },
+    body: JSON.stringify(data),
+  });
+  if (!res.ok) throw new Error('无法启动传输，请检查登录状态和文件授权');
+  return res.json();
+}
+
+function registerNasHandlers(dataDir) {
+  ipcMain.handle('bipolar:pick-upload-files', async () => {
+    const epoch = serverInstance.oaAccountStore.getEpoch();
+    const result = await dialog.showOpenDialog(mainWindow, { properties: ['openFile', 'multiSelections'] });
+    if (result.canceled || epoch !== serverInstance.oaAccountStore.getEpoch()) return [];
+    return registerAuthorizedUploadPaths(result.filePaths, dataDir);
+  });
+  ipcMain.handle('bipolar:register-upload-files', (_ev, paths) => registerAuthorizedUploadPaths(paths, dataDir));
+  ipcMain.handle('bipolar:start-nas-upload', async (_ev, { spaceId, dir, fileTokens }) => {
+    if (!Array.isArray(fileTokens) || !fileTokens.length || new Set(fileTokens).size !== fileTokens.length) {
+      throw new Error('请选择有效文件');
+    }
+    const items = fileTokens.map(key => {
+      const item = uploadHandles.get(key);
+      if (!item || item.expiresAt <= Date.now() || item.accountEpoch !== serverInstance.oaAccountStore.getEpoch()) {
+        throw new Error('文件授权已失效，请重新选择');
+      }
+      return item;
+    });
+    // 在第一个 await 前一次性消费全部句柄，阻止双击或并发重放。
+    for (const key of fileTokens) uploadHandles.delete(key);
+    return Promise.all(items.map(item => diskRequest(spaceId, 'upload', {
+      dir, filePath: item.realPath, fileName: item.name, identity: item.identity, accountEpoch: item.accountEpoch,
+    })));
+  });
+  ipcMain.handle('bipolar:download-nas-file', async (_ev, { spaceId, path: relPath, filename }) => {
+    const accountEpoch = serverInstance.oaAccountStore.getEpoch();
+    const fileName = safeFilename(filename);
+    const result = await dialog.showSaveDialog(mainWindow, {
+      defaultPath: path.join(app.getPath('downloads'), fileName),
+    });
+    if (result.canceled || !result.filePath) return null;
+    return diskRequest(spaceId, 'download', { relPath, destPath: result.filePath, fileName, accountEpoch });
+  });
+  ipcMain.handle('bipolar:show-in-folder', (_ev, taskId) => {
+    const savedPath = downloads.get(taskId);
+    if (!savedPaths.has(savedPath) || !fs.existsSync(savedPath)) throw new Error('下载文件不存在或授权已失效');
+    shell.showItemInFolder(savedPath);
+    return true;
+  });
+}
+
 function registerIpcHandlers(dataDir) {
+  registerNasHandlers(dataDir);
   ipcMain.handle('bipolar:app-info', () => ({
     version: APP_VERSION,
     platform: process.platform,
@@ -238,14 +350,18 @@ function registerIpcHandlers(dataDir) {
       return { ok: false, status: 405, data: { error: '不支持的请求方法' } };
     }
     const cleanPath = String(apiPath || '');
-    if (!cleanPath.startsWith('/api/') || cleanPath.includes('..') || cleanPath.includes('\n')) {
+    const pathname = new URL(cleanPath, serverInstance.url).pathname;
+    if (pathname.startsWith('/api/internal/')) {
+      return { ok: false, status: 403, data: { error: '禁止调用主进程内部接口' } };
+    }
+    if (!cleanPath.startsWith('/api/') || !pathname.startsWith('/api/') || /[\r\n\\]/.test(cleanPath)) {
       return { ok: false, status: 400, data: { error: '非法的本地接口路径' } };
     }
 
     const headers = {
       'X-Connector-Secret': serverInstance.secret,
     };
-    const fetchOpts = { method: upperMethod, headers };
+    const fetchOpts = { method: upperMethod, headers, redirect: 'manual' };
     if (body !== undefined && upperMethod !== 'GET') {
       headers['Content-Type'] = 'application/json';
       fetchOpts.body = JSON.stringify(body);
@@ -271,11 +387,16 @@ app.on('activate', () => {
   showMainWindow();
 });
 
-app.on('before-quit', () => {
+let closing;
+app.on('before-quit', event => {
   isQuitting = true;
-  if (serverInstance) {
-    serverInstance.engine.stopAllListeners();
-  }
+  if (!serverInstance) return;
+  event.preventDefault();
+  // 等 .part 清理及监听关闭完成后再允许 Electron 退出。
+  closing ??= serverInstance.close().finally(() => {
+    serverInstance = null;
+    app.quit();
+  });
 });
 
 app.whenReady().then(async () => {
@@ -287,6 +408,8 @@ app.whenReady().then(async () => {
 
   serverInstance = await createConnectorServer({
     dataDir,
+    desktopInternalSecret,
+    onDownloaded: rememberDownload,
     port: 0, // Electron 模式下动态分配 127.0.0.1 端口，零端口冲突
     cryptoAdapter,
     appVersion: APP_VERSION,
@@ -320,6 +443,21 @@ app.whenReady().then(async () => {
     void serverInstance?.engine.handleSystemResume();
   });
 
+  const push = (channel, value) => {
+    if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(channel, value);
+  };
+  serverInstance.nasProxy.subscribeTransfers(items => push('bipolar:transfer', items));
+  let lastEpoch = serverInstance.oaAccountStore.getEpoch();
+  serverInstance.oaAccountStore.subscribe(account => {
+    const epoch = serverInstance.oaAccountStore.getEpoch();
+    if (epoch !== lastEpoch || account.mustChangePassword) {
+      lastEpoch = epoch;
+      uploadHandles.clear();
+      downloads.clear();
+      savedPaths.clear();
+    }
+    push('bipolar:oa-account', account);
+  });
   registerIpcHandlers(dataDir);
   createTray();
   createWindow(serverInstance.url);

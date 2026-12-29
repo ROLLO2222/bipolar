@@ -6,6 +6,14 @@
  * - 支持 list_rooms 拉取当前令牌有权限访问的项目列表供桌面端下拉选择。
  */
 
+import { normalizeOaBaseUrl } from './oa-account.mjs';
+
+function oaBase(raw) {
+  const base = normalizeOaBaseUrl(raw);
+  if (!base) throw new Error('OA 地址无效');
+  return base;
+}
+
 function buildAbortSignal(timeoutMs, externalSignal) {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
   if (!externalSignal) return timeoutSignal;
@@ -21,7 +29,7 @@ function buildAbortSignal(timeoutMs, externalSignal) {
 
 export async function mcpCall(oaUrl, token, toolName, args = {}, opts = {}) {
   const timeoutMs = opts.timeoutMs ?? 25_000;
-  const endpoint = `${String(oaUrl || '').replace(/\/+$/, '')}/mcp`;
+  const endpoint = `${oaBase(oaUrl)}/mcp`;
   const res = await fetch(endpoint, {
     method: 'POST',
     headers: {
@@ -35,6 +43,7 @@ export async function mcpCall(oaUrl, token, toolName, args = {}, opts = {}) {
       method: 'tools/call',
       params: { name: toolName, arguments: args },
     }),
+    redirect: 'manual',
     signal: buildAbortSignal(timeoutMs, opts.signal),
   });
 
@@ -214,4 +223,200 @@ export async function listOaProjects(oaUrl, token, signal) {
     });
   }
   return { projects, rawText: text };
+}
+
+/** 识别是否为“目标 OA 服务端尚未升级 Agent 全局监听端点”的响应（404 或旧 /api Cookie 拦截的 401） */
+function isLegacyOaGlobalUnsupported(status, data, rawText) {
+  if (status === 404) return true;
+  if (status === 401 && data?.code !== 'agent_auth_failed') {
+    const msg = String(data?.error || rawText || '');
+    if (msg.includes('未登录') || msg.includes('会话已失效')) return true;
+  }
+  return false;
+}
+
+/** 通用 Bearer JSON 请求封装（供 /api/agent/* 使用） */
+async function agentJsonRequest(oaUrl, token, method, apiPath, body, opts = {}) {
+  const timeoutMs = opts.timeoutMs ?? 25_000;
+  const base = oaBase(oaUrl);
+  const headers = {
+    Accept: 'application/json',
+    Authorization: `Bearer ${token}`,
+  };
+  const fetchOpts = {
+    method,
+    headers,
+    redirect: 'manual',
+    signal: buildAbortSignal(timeoutMs, opts.signal),
+  };
+  if (body !== undefined && method !== 'GET') {
+    headers['Content-Type'] = 'application/json';
+    fetchOpts.body = JSON.stringify(body);
+  }
+  const res = await fetch(`${base}${apiPath}`, fetchOpts);
+  const rawText = await res.text();
+  let data = null;
+  try {
+    data = rawText ? JSON.parse(rawText) : {};
+  } catch {
+    data = null;
+  }
+  if (!res.ok) {
+    const err = new Error(data?.error || `OA HTTP ${res.status}: ${rawText.slice(0, 200)}`);
+    err.status = res.status;
+    err.code = data?.code || '';
+    if (isLegacyOaGlobalUnsupported(res.status, data, rawText)) {
+      err.isLegacyOaUnsupported = true;
+    }
+    throw err;
+  }
+  return data || {};
+}
+
+/**
+ * 识别当前令牌绑定的岗位 Agent 身份与授权项目列表（方案 B）：
+ * - 若目标 OA 尚未升级全局接口，自动降级调用 MCP list_rooms 验证令牌并返回 { legacyOaServer: true, authorizedProjects }。
+ */
+export async function getOaAgentProfile(oaUrl, token, signal) {
+  try {
+    const data = await agentJsonRequest(oaUrl, token, 'GET', '/api/agent/profile', undefined, { signal });
+    return {
+      legacyOaServer: false,
+      legacyTokenUnsupported: false,
+      agent: data.agent || null,
+      defaultSessionName: data.defaultSessionName || '',
+      authorizedProjects: Array.isArray(data.authorizedProjects) ? data.authorizedProjects : [],
+    };
+  } catch (err) {
+    if (err.code === 'legacy_token_unsupported') {
+      const fallback = await listOaProjects(oaUrl, token, signal);
+      return {
+        legacyOaServer: false,
+        legacyTokenUnsupported: true,
+        agent: null,
+        defaultSessionName: '',
+        authorizedProjects: fallback.projects || [],
+      };
+    }
+    if (err.isLegacyOaUnsupported) {
+      const fallback = await listOaProjects(oaUrl, token, signal);
+      return {
+        legacyOaServer: true,
+        legacyTokenUnsupported: false,
+        agent: null,
+        defaultSessionName: '',
+        authorizedProjects: fallback.projects || [],
+      };
+    }
+    throw err;
+  }
+}
+
+/** 建立/续期 Agent 级全局监听连接（返回 alk_ 监听密钥、身份与离线待回复任务） */
+export async function connectOaAgentGlobal({ oaUrl, token, sessionName, role, projectSlug, signal }) {
+  const data = await agentJsonRequest(
+    oaUrl,
+    token,
+    'POST',
+    '/api/agent/connect',
+    {
+      ...(sessionName ? { sessionName } : {}),
+      ...(role ? { role } : {}),
+      ...(projectSlug ? { projectSlug } : {}),
+    },
+    { signal },
+  );
+  const listenKey = String(data.listenKey || '').trim();
+  if (!listenKey) {
+    throw new Error('OA 全局连接响应中缺少 listenKey');
+  }
+  const cleanBase = oaBase(oaUrl);
+  return {
+    agent: data.agent || null,
+    sessionName: data.sessionName || sessionName || '',
+    role: data.role || role || '',
+    listenKey,
+    // 固定使用已配置规范化 oaUrl 拼接，避免服务端未设 PUBLIC_URL 时下发 127.0.0.1 导致跨机失联（P1-4）
+    listenUrl: `${cleanBase}/listen-agent/${encodeURIComponent(listenKey)}`,
+    globalPaused: !!data.globalPaused,
+    authorizedProjectCount: Number(data.authorizedProjectCount || 0),
+    pendingTasks: Array.isArray(data.pendingTasks) ? data.pendingTasks : [],
+  };
+}
+
+/** 拉取当前 Agent 全部授权项目下的待回复任务（服务端自动按需安全 join 目标房间） */
+export async function fetchOaAgentPending({ oaUrl, token, sessionName, role, projectSlug, includeOpenPending = false, signal }) {
+  const data = await agentJsonRequest(
+    oaUrl,
+    token,
+    'POST',
+    '/api/agent/pending',
+    {
+      ...(sessionName ? { sessionName } : {}),
+      ...(role ? { role } : {}),
+      ...(projectSlug ? { projectSlug } : {}),
+      includeOpenPending: !!includeOpenPending,
+    },
+    { signal },
+  );
+  return {
+    tasks: Array.isArray(data.tasks) ? data.tasks : [],
+    authorizedProjectCount: Number(data.authorizedProjectCount || 0),
+  };
+}
+
+/** 对齐 formatReadThread。标题与发送者均可包含分隔符，故由最右侧合法后缀确定边界。 */
+export function parseThreadContextText(rawText) {
+  const raw = String(rawText ?? '');
+  const lines = raw.split(/\r?\n/);
+  const head = /^(t\d+)「(.+)」\s*(已解决，只读|已暂停·需人工介入.*|进行中 · .*)$/.exec(lines[0]);
+  const statusText = head?.[3] || '';
+  const result = {
+    rawText: raw, threadId: head?.[1] || '', title: head?.[2] || '', statusText,
+    isPaused: statusText.includes('已暂停'), isResolved: statusText.includes('已解决'),
+    summary: '', waitingLine: '', truncatedNotice: '', audience: '', messages: [],
+  };
+  let current;
+  let body = [];
+  function finish() {
+    if (current) current.body = body.join('\n');
+    current = null;
+    body = [];
+  }
+  const bodyLines = lines.slice(head ? 1 : 0);
+  let lastNonEmptyIdx = -1;
+  for (let i = bodyLines.length - 1; i >= 0; i -= 1) {
+    if (bodyLines[i].trim()) {
+      lastNonEmptyIdx = i;
+      break;
+    }
+  }
+  for (let idx = 0; idx < bodyLines.length; idx += 1) {
+    const line = bodyLines[idx];
+    const system = /^\[m(\d+)\]\s+系统：(.*)$/.exec(line);
+    const sender = /^\[m(\d+)\]\s+(.+)（([^）]+)）：$/.exec(line);
+    const inHeader = result.messages.length === 0;
+    if (system || sender) {
+      finish();
+      if (system) {
+        result.messages.push({ msgId: 'm' + system[1], sender: '系统', meta: '系统消息', body: system[2], isSystem: true });
+      } else {
+        current = { msgId: 'm' + sender[1], sender: sender[2], meta: sender[3], isSystem: false };
+        result.messages.push(current);
+      }
+    } else if (inHeader && /^结论：/.test(line)) {
+      result.summary = line.slice(3);
+    } else if (
+      (inHeader && /^(在等\s+|无人待回复$)/.test(line)) ||
+      (!inHeader && idx === lastNonEmptyIdx && /^(?:在等\s+.+\s+回复|无人待回复)$/.test(line))
+    ) {
+      finish();
+      result.waitingLine = line;
+    } else if (inHeader && /^（前面还有\s+\d+\s+条/.test(line)) {
+      result.truncatedNotice = line;
+    } else if (current) body.push(line);
+    else if (inHeader && line.startsWith('发起人 ')) result.audience = line;
+  }
+  finish();
+  return result;
 }

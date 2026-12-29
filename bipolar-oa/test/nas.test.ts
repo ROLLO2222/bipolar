@@ -6,6 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/server/config.js';
+import { parseDfPkOutput } from '../src/server/core/nas.js';
 import {
   CookieClient,
   activateTestUser,
@@ -1256,5 +1257,297 @@ describe('NAS 文件权限网关（安全隔离、四维权限、流式上传与
     });
     expect(specialDl.status).toBe(200);
     expect(await specialDl.text()).toBe('%PDF-1.4 DOT_OK');
+  });
+
+  it('一键扫描候选挂载卷与批量登记挂载卷/目录空间：权限隔离、软链过滤、防父子重叠、敏感保护与单次上限', async () => {
+    // 准备一个含多个平级部门共享子目录的白名单根，以及一个软链逃逸陷阱与一个群晖元数据目录
+    const batchRoot = path.join(tmpRoot, 'multi-shares');
+    fs.mkdirSync(path.join(batchRoot, '财务部'), { recursive: true });
+    fs.mkdirSync(path.join(batchRoot, '设计部'), { recursive: true });
+    fs.mkdirSync(path.join(batchRoot, '电商中心'), { recursive: true });
+    fs.mkdirSync(path.join(batchRoot, '@eaDir'), { recursive: true });
+    fs.symlinkSync(outsideDir, path.join(batchRoot, 'evil-link'));
+
+    srv = await startHttpTestServer({ nasAllowedRoots: [batchRoot] });
+    const { service, adminUser } = srv.env;
+
+    const designDept = service.org.createDepartment(adminUser, { name: '设计部' });
+    const financeDept = service.org.createDepartment(adminUser, { name: '财务部' });
+    const sysCreated = await service.org.createUser(adminUser, {
+      username: 'sys_batch',
+      displayName: '管理员B',
+      role: 'sysadmin',
+    });
+    activateTestUser(srv.env, sysCreated.user.id, 'SysPass#2026');
+    const empCreated = await service.org.createUser(adminUser, {
+      username: 'emp_batch',
+      displayName: '员工B',
+      role: 'employee',
+    });
+    activateTestUser(srv.env, empCreated.user.id, 'EmpPass#2026');
+
+    const bossClient = new CookieClient(srv.baseUrl);
+    await bossClient.login('admin', 'AdminPass#2026');
+    const sysClient = new CookieClient(srv.baseUrl);
+    await sysClient.login('sys_batch', 'SysPass#2026');
+    const empClient = new CookieClient(srv.baseUrl);
+    await empClient.login('emp_batch', 'EmpPass#2026');
+
+    // 1. 普通员工禁止调用 discover / batch 接口（403）
+    expect((await empClient.req('GET', '/api/nas/mounts/discover')).status).toBe(403);
+    expect((await empClient.req('POST', '/api/nas/mounts/batch', { items: [] })).status).toBe(403);
+    expect((await empClient.req('POST', '/api/nas/spaces/batch', { items: [] })).status).toBe(403);
+
+    // 2. 老板扫描白名单根：自动发现白名单根自身 + 3 个合法子共享目录，严格跳过 @eaDir 与符号链接 evil-link
+    const disc1 = await bossClient.req<{
+      allowedRoots: string[];
+      candidates: { rootPath: string; suggestedName: string; isRootItself: boolean; alreadyMounted: boolean; conflictReason: string | null }[];
+    }>('GET', '/api/nas/mounts/discover');
+    expect(disc1.status).toBe(200);
+    const names1 = disc1.data.candidates.map((c) => c.suggestedName);
+    expect(names1).toContain('财务部');
+    expect(names1).toContain('设计部');
+    expect(names1).toContain('电商中心');
+    expect(names1).not.toContain('@eaDir');
+    expect(names1).not.toContain('evil-link');
+
+    // 3. 批量登记挂载卷并同时自动创建部门目录空间（含 1 个冲突父根验证隔离报错不影响其余合法项）
+    const batchMountRes = await bossClient.req<{
+      created: { mount: { id: number; name: string }; space: { slug: string; isSensitive: boolean } | null; spaceError: string | null }[];
+      failed: { rootPath: string; error: string }[];
+    }>('POST', '/api/nas/mounts/batch', {
+      items: [
+        {
+          name: '群晖-设计部',
+          rootPath: path.join(batchRoot, '设计部'),
+          protocol: 'local',
+          nasHost: '192.168.110.49',
+          shareName: '设计部',
+          autoCreateSpace: {
+            slug: 'design-share',
+            name: '设计部',
+            spaceType: 'department',
+            departmentId: designDept.id,
+            defaultAccess: 'rw',
+          },
+        },
+        {
+          name: '群晖-财务部',
+          rootPath: path.join(batchRoot, '财务部'),
+          protocol: 'local',
+          nasHost: '192.168.110.49',
+          shareName: '财务部',
+          autoCreateSpace: {
+            slug: 'finance-share',
+            name: '财务部',
+            spaceType: 'department',
+            departmentId: financeDept.id,
+            defaultAccess: 'ro',
+            isSensitive: true,
+          },
+        },
+        // 故意追加父目录以验证后端防父子重叠拦截
+        {
+          name: '非法父目录',
+          rootPath: batchRoot,
+          protocol: 'local',
+        },
+      ],
+    });
+    expect(batchMountRes.status).toBe(201);
+    expect(batchMountRes.data.created.length).toBe(2);
+    expect(batchMountRes.data.created[0].space?.slug).toBe('design-share');
+    expect(batchMountRes.data.created[1].space?.isSensitive).toBe(true);
+    expect(batchMountRes.data.failed.length).toBe(1);
+    expect(batchMountRes.data.failed[0].error).toMatch(/重叠/);
+
+    // 4. 登记后再次扫描：已登记项标记 alreadyMounted，父根标记 conflictReason，剩余未登记「电商中心」依然可勾选
+    const disc2 = await bossClient.req<{
+      candidates: { suggestedName: string; isRootItself: boolean; alreadyMounted: boolean; conflictReason: string | null }[];
+    }>('GET', '/api/nas/mounts/discover');
+    expect(disc2.status).toBe(200);
+    const rootItem = disc2.data.candidates.find((c) => c.isRootItself)!;
+    expect(rootItem.conflictReason).toMatch(/重叠/);
+    expect(disc2.data.candidates.find((c) => c.suggestedName === '设计部')?.alreadyMounted).toBe(true);
+    expect(disc2.data.candidates.find((c) => c.suggestedName === '电商中心')?.alreadyMounted).toBe(false);
+
+    // 5. sysadmin 批量创建目录空间：正常平级目录成功，尝试创建敏感空间被安全红线拦截
+    const opsMount = await service.nas.createMount(adminUser, {
+      name: '群晖-电商中心',
+      rootPath: path.join(batchRoot, '电商中心'),
+      protocol: 'local',
+    });
+    fs.mkdirSync(path.join(batchRoot, '电商中心', '2024素材'), { recursive: true });
+    fs.mkdirSync(path.join(batchRoot, '电商中心', '2025素材'), { recursive: true });
+    fs.mkdirSync(path.join(batchRoot, '电商中心', '机密底价'), { recursive: true });
+
+    const batchSpaceRes = await sysClient.req<{
+      created: { slug: string }[];
+      failed: { relativePath: string; error: string }[];
+    }>('POST', '/api/nas/spaces/batch', {
+      items: [
+        { mountId: opsMount.id, slug: 'ops-2024', name: '2024素材', relativePath: '2024素材', spaceType: 'shared', defaultAccess: 'rw' },
+        { mountId: opsMount.id, slug: 'ops-2025', name: '2025素材', relativePath: '2025素材', spaceType: 'shared', defaultAccess: 'ro' },
+        {
+          mountId: opsMount.id,
+          slug: 'ops-secret',
+          name: '机密底价',
+          relativePath: '机密底价',
+          spaceType: 'shared',
+          isSensitive: true,
+        },
+      ],
+    });
+    expect(batchSpaceRes.status).toBe(201);
+    expect(batchSpaceRes.data.created.map((s) => s.slug)).toEqual(['ops-2024', 'ops-2025']);
+    expect(batchSpaceRes.data.failed.length).toBe(1);
+    expect(batchSpaceRes.data.failed[0].error).toMatch(/老板/);
+
+    // 6. 单次超过 50 项上限被拒绝（400，挂载卷与目录空间双接口均覆盖）
+    const over50 = Array.from({ length: 51 }, (_, i) => ({ name: `m${i}`, rootPath: path.join(batchRoot, `x${i}`) }));
+    expect((await bossClient.req('POST', '/api/nas/mounts/batch', { items: over50 })).status).toBe(400);
+    const over50Spaces = Array.from({ length: 51 }, (_, i) => ({
+      mountId: opsMount.id,
+      slug: `sp-${i}`,
+      name: `sp-${i}`,
+      relativePath: `dir-${i}`,
+      spaceType: 'shared',
+    }));
+    expect((await bossClient.req('POST', '/api/nas/spaces/batch', { items: over50Spaces })).status).toBe(400);
+
+    // 7. R1 回归（P1-1）：数组含非法元素（null / 非对象 autoCreateSpace）返回脱敏失败提示，绝不泄露 TypeError
+    const badBatchMounts = await bossClient.req<{
+      created: { spaceError: string | null }[];
+      failed: { error: string }[];
+    }>('POST', '/api/nas/mounts/batch', {
+      items: [null, 'bad-str'],
+    });
+    expect(badBatchMounts.status).toBe(201);
+    expect(badBatchMounts.data.failed.length).toBe(2);
+    expect(badBatchMounts.data.failed[0].error).toBe('请求项格式无效。');
+    expect(badBatchMounts.data.failed[0].error).not.toMatch(/TypeError/i);
+
+    const badBatchSpaces = await bossClient.req<{ failed: { error: string }[] }>('POST', '/api/nas/spaces/batch', {
+      items: [null, 123],
+    });
+    expect(badBatchSpaces.status).toBe(201);
+    expect(badBatchSpaces.data.failed.length).toBe(2);
+    expect(badBatchSpaces.data.failed[0].error).toBe('请求项格式无效。');
+
+    // 8. R1 回归（P1-3）：同批父子/大小写重叠拦截 + SMB 批量登记写哨兵 + 已登记白名单根下敏感空间不对 sysadmin 泄露
+    fs.mkdirSync(path.join(batchRoot, '电商中心', 'DesignSub', 'nested'), { recursive: true });
+    const overlapSpaces = await bossClient.req<{ created: { slug: string }[]; failed: { error: string }[] }>(
+      'POST',
+      '/api/nas/spaces/batch',
+      {
+        items: [
+          { mountId: opsMount.id, slug: 'design-sub', name: '设计子集', relativePath: 'DesignSub', spaceType: 'shared' },
+          { mountId: opsMount.id, slug: 'design-case', name: '大小写变体', relativePath: 'designsub', spaceType: 'shared' },
+          { mountId: opsMount.id, slug: 'design-child', name: '子目录穿透', relativePath: 'DesignSub/nested', spaceType: 'shared' },
+        ],
+      },
+    );
+    expect(overlapSpaces.status).toBe(201);
+    expect(overlapSpaces.data.created.map((s) => s.slug)).toEqual(['design-sub']);
+    expect(overlapSpaces.data.failed.length).toBe(2);
+    expect(overlapSpaces.data.failed.every((f) => /重叠/.test(f.error))).toBe(true);
+
+    // 独立白名单根登记为 SMB 挂载卷后，生成哨兵文件，且卷内敏感目录 cost-secret 绝不在 sysadmin 调 discover 时展开泄露
+    await srv.close();
+    const smbRoot = path.join(tmpRoot, 'smb-single-root');
+    fs.mkdirSync(path.join(smbRoot, 'cost-secret'), { recursive: true });
+    fs.mkdirSync(path.join(smbRoot, 'public-docs'), { recursive: true });
+    srv = await startHttpTestServer({ nasAllowedRoots: [smbRoot, smbRoot] });
+    const { service: s2, adminUser: a2 } = srv.env;
+    const sys2 = await s2.org.createUser(a2, { username: 'sys_disc2', displayName: '管理员2', role: 'sysadmin' });
+    activateTestUser(srv.env, sys2.user.id, 'SysPass2#2026');
+    const boss2 = new CookieClient(srv.baseUrl);
+    await boss2.login('admin', 'AdminPass#2026');
+    const sys2Client = new CookieClient(srv.baseUrl);
+    await sys2Client.login('sys_disc2', 'SysPass2#2026');
+
+    const smbBatch = await boss2.req<{ created: { mount: { id: number }; spaceError: string | null }[] }>(
+      'POST',
+      '/api/nas/mounts/batch',
+      {
+        items: [{ name: '群晖SMB卷', rootPath: smbRoot, protocol: 'smb', nasHost: '192.168.110.49', shareName: 'smb-single', autoCreateSpace: true }],
+      },
+    );
+    expect(smbBatch.status).toBe(201);
+    expect(smbBatch.data.created.length).toBe(1);
+    expect(smbBatch.data.created[0].spaceError).toBe('自动创建空间参数格式无效。');
+    expect(fs.existsSync(path.join(smbRoot, '.bipolar-nas-mount.json'))).toBe(true);
+
+    await s2.nas.createSpace(a2, {
+      mountId: smbBatch.data.created[0].mount.id,
+      slug: 'cost-secret',
+      name: '核心底价',
+      relativePath: 'cost-secret',
+      spaceType: 'shared',
+      isSensitive: true,
+    });
+
+    const sysDisc = await sys2Client.req<{
+      allowedRoots: string[];
+      candidates: { rootPath: string; suggestedName: string; alreadyMounted: boolean }[];
+    }>('GET', '/api/nas/mounts/discover');
+    expect(sysDisc.status).toBe(200);
+    // P2-1：重复白名单根自动去重
+    expect(sysDisc.data.allowedRoots.length).toBe(1);
+    // 已登记白名单根不再展开其子目录，绝不泄露 cost-secret
+    expect(sysDisc.data.candidates.length).toBe(1);
+    expect(sysDisc.data.candidates[0].alreadyMounted).toBe(true);
+    expect(sysDisc.data.candidates.some((c) => c.suggestedName === 'cost-secret')).toBe(false);
+  });
+
+  it('df -Pk 容量解析校准：兼容超长 SMB 共享折行、含空格路径、满盘 0 剩余及真实挂载容量', async () => {
+    // 1. 标准单行
+    expect(
+      parseDfPkOutput(
+        'Filesystem   1024-blocks      Used Available Capacity  Mounted on\n//192.168.110.49/Bipolar-lab 31250000000 1250000000 30000000000    4% /nas/Bipolar-lab\n',
+      ),
+    ).toEqual({
+      totalBytes: 31250000000 * 1024,
+      freeBytes: 30000000000 * 1024,
+    });
+
+    // 2. 超长设备名折行 + 含空格共享名与含空格挂载点路径
+    expect(
+      parseDfPkOutput(
+        [
+          'Filesystem 1024-blocks Used Available Use% Mounted on',
+          '//bipolar_oa_svc@192.168.110.49/My Share 2026',
+          '  10485760   2097152   8388608  20% /Volumes/My Share 2026',
+        ].join('\n'),
+      ),
+    ).toEqual({
+      totalBytes: 10485760 * 1024,
+      freeBytes: 8388608 * 1024,
+    });
+
+    // 3. 磁盘满盘 Available = 0 合法
+    expect(
+      parseDfPkOutput('Filesystem 1024-blocks Used Available Use% Mounted on\n/dev/sda1 2048 2048 0 100% /mnt/full\n'),
+    ).toEqual({
+      totalBytes: 2048 * 1024,
+      freeBytes: 0,
+    });
+
+    // 4. 异常或空输出安全返回 null
+    expect(parseDfPkOutput('')).toBeNull();
+    expect(parseDfPkOutput('Filesystem 1024-blocks\ninvalid output')).toBeNull();
+
+    // 5. 真实挂载卷健康检查返回准确非空正整数容量
+    srv = await startHttpTestServer({ nasAllowedRoots: [nasRoot] });
+    const mount = await srv.env.service.nas.createMount(srv.env.adminUser, {
+      name: '容量校准测试卷',
+      rootPath: nasRoot,
+      protocol: 'local',
+    });
+    expect(mount.online).toBe(true);
+    expect(typeof mount.totalBytes).toBe('number');
+    expect((mount.totalBytes ?? 0) > 0).toBe(true);
+    expect(typeof mount.freeBytes).toBe('number');
+    expect((mount.freeBytes ?? -1) >= 0).toBe(true);
   });
 });

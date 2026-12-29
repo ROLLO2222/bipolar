@@ -7,6 +7,7 @@
  * - 同目录独占临时文件原子上传防 EXDEV 与 TOCTOU，在线预览仅内联白名单光栅图防同源 SVG/HTML XSS（P0-6）；
  * - 四维权限引擎严格对齐 PolicyEngine B2/B3/B4/G9 铁律（sysadmin 分权、兼岗严格求交、敏感双授权、分支停用双阻断）。
  */
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
@@ -20,8 +21,14 @@ import type {
   NasAccessDenyDto,
   NasAccessGrantDto,
   NasAccessLevel,
+  NasBatchMountItemInput,
+  NasBatchMountsResponseDto,
+  NasBatchSpaceItemInput,
+  NasBatchSpacesResponseDto,
   NasDenySubjectType,
   NasDirListingDto,
+  NasDiscoverCandidateDto,
+  NasDiscoverMountsResponseDto,
   NasDocxPreviewDto,
   NasEffectivePermissionDto,
   NasFileEntryDto,
@@ -123,6 +130,8 @@ const MAX_CHUNK_BYTES = 64 * 1024 * 1024;
 const UPLOAD_SESSION_TTL_MS = 12 * 3600 * 1000;
 const MAX_UPLOAD_SESSIONS_PER_USER = 16;
 const MAX_UPLOAD_SESSIONS_GLOBAL = 128;
+const MAX_BATCH_NAS_ITEMS = 50;
+const MAX_DISCOVER_CHILDREN_PER_ROOT = 100;
 const WIN_RESERVED_RE = /^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(\..*)?$/i;
 const NAS_NOT_FOUND_ADVICE = '用 nas_list_spaces 确认你有权限访问的 NAS 空间与路径后再调用。';
 
@@ -388,12 +397,47 @@ function bufferLooksBinary(buf: Buffer): boolean {
   return false;
 }
 
+/**
+ * 解析 POSIX `df -Pk -- <dir>` 标准 1024-byte 块输出（底层走 statvfs f_frsize，
+ * 避免 Linux Docker VirtioFS/FUSE/SMB 下 Node fs.statfs 使用 f_bsize 导致容量被放大 16~32 倍）。
+ */
+export function parseDfPkOutput(stdout: string): { totalBytes: number; freeBytes: number } | null {
+  const lines = String(stdout ?? '')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (lines.length < 2) return null;
+  const dataLine = lines.slice(1).join(' ');
+  const m = /^.*?\s+(\d+)\s+(\d+)\s+(\d+)\s+(?:\d+%|-+)\s+\//.exec(dataLine);
+  if (!m) return null;
+  const totalBytes = Number(m[1]) * 1024;
+  const freeBytes = Number(m[3]) * 1024;
+  if (
+    !Number.isSafeInteger(totalBytes) ||
+    totalBytes <= 0 ||
+    !Number.isSafeInteger(freeBytes) ||
+    freeBytes < 0
+  ) {
+    return null;
+  }
+  return { totalBytes, freeBytes };
+}
+
 export class NasService {
   /** 活跃的分片断点续传会话（按 uploadId 索引，仅存服务端内存，零 DB Schema 变更） */
   private readonly uploadSessions = new Map<string, ChunkedUploadSession>();
   /** 并发 init 配额预占计数器，防止异步创建 .part 期间绕过单用户/全局会话上限 */
   private readonly pendingInitByUser = new Map<number, number>();
   private pendingInitGlobal = 0;
+  /** 磁盘容量短时缓存（成功 10s，全失败 3s，上限 128 条）与同路径并发单飞合并 */
+  private readonly capacityCache = new Map<
+    string,
+    { totalBytes: number | null; freeBytes: number | null; expiresAt: number }
+  >();
+  private readonly inflightCapacity = new Map<
+    string,
+    Promise<{ totalBytes: number | null; freeBytes: number | null }>
+  >();
 
   constructor(
     private readonly db: DB,
@@ -575,16 +619,78 @@ export class NasService {
       }
     }
 
-    let totalBytes: number | null = null;
-    let freeBytes: number | null = null;
-    try {
-      const sf = await fsp.statfs(realRoot);
-      totalBytes = Number(sf.blocks) * Number(sf.bsize);
-      freeBytes = Number(sf.bavail) * Number(sf.bsize);
-    } catch {
-      /* 部分虚拟文件系统不支持 statfs 时留空 */
-    }
+    const { totalBytes, freeBytes } = await this.readDiskCapacityBytes(realRoot);
     return { online: true, offlineReason: null, realRoot, totalBytes, freeBytes };
+  }
+
+  /**
+   * 异步读取挂载点真实总容量与可用空间：
+   * - POSIX 优先调用 `df -Pk -- <realDir>`（走 statvfs f_frsize，兼容 VirtioFS / SMB / NFS）；
+   * - Windows 或 df 超时/不可用时平滑回退 `fs.promises.statfs`；
+   * - 内置同路径并发单飞合并与 10s/3s 短缓存防高频 fork 与离线阻塞雪崩。
+   */
+  private async readDiskCapacityBytes(
+    realDir: string,
+  ): Promise<{ totalBytes: number | null; freeBytes: number | null }> {
+    if (!realDir || !path.isAbsolute(realDir)) {
+      return { totalBytes: null, freeBytes: null };
+    }
+    const now = this.clock.now();
+    const cached = this.capacityCache.get(realDir);
+    if (cached && cached.expiresAt > now) {
+      return { totalBytes: cached.totalBytes, freeBytes: cached.freeBytes };
+    }
+    const existing = this.inflightCapacity.get(realDir);
+    if (existing) return existing;
+
+    const task = (async (): Promise<{ totalBytes: number | null; freeBytes: number | null }> => {
+      let result: { totalBytes: number | null; freeBytes: number | null } | null = null;
+      if (process.platform !== 'win32') {
+        result = await new Promise<{ totalBytes: number; freeBytes: number } | null>((resolve) => {
+          execFile(
+            'df',
+            ['-Pk', '--', realDir],
+            {
+              timeout: 2500,
+              killSignal: 'SIGKILL',
+              maxBuffer: 64 * 1024,
+              env: { ...process.env, LC_ALL: 'C' },
+            },
+            (err, stdout) => {
+              if (err || !stdout) return resolve(null);
+              resolve(parseDfPkOutput(String(stdout)));
+            },
+          );
+        });
+      }
+      if (!result) {
+        try {
+          const sf = await fsp.statfs(realDir);
+          const totalBytes = Number(sf.blocks) * Number(sf.bsize);
+          const freeBytes = Number(sf.bavail) * Number(sf.bsize);
+          if (Number.isFinite(totalBytes) && totalBytes > 0 && Number.isFinite(freeBytes) && freeBytes >= 0) {
+            result = { totalBytes, freeBytes };
+          }
+        } catch {
+          /* 部分虚拟文件系统不支持 statfs 时留空 */
+        }
+      }
+      const finalVal = result ?? { totalBytes: null, freeBytes: null };
+      if (this.capacityCache.size >= 128) {
+        const oldest = this.capacityCache.keys().next().value;
+        if (oldest !== undefined) this.capacityCache.delete(oldest);
+      }
+      const ttlMs = finalVal.totalBytes !== null ? 10_000 : 3_000;
+      this.capacityCache.set(realDir, { ...finalVal, expiresAt: this.clock.now() + ttlMs });
+      return finalVal;
+    })();
+
+    this.inflightCapacity.set(realDir, task);
+    try {
+      return await task;
+    } finally {
+      this.inflightCapacity.delete(realDir);
+    }
   }
 
   /** P0-2：严禁任意两个挂载卷（含已停用）之间存在相等或双向父子目录重叠（大小写不敏感 + NFC） */
@@ -1344,6 +1450,276 @@ export class NasService {
     this.notifier.emit({ type: 'nas' });
     const mounts = await this.listMounts(actorUser);
     return mounts.find((m) => m.id === mountId)!;
+  }
+
+  /**
+   * 扫描 NAS_ALLOWED_ROOTS 白名单下的候选挂载卷（仅老板/管理员）：
+   * - 仅扫描白名单根自身及未登记白名单根下的一级非软链子目录，跳过敏感系统目录与群晖元数据；
+   * - 若白名单根本身已登记为挂载卷，绝不再枚举其子目录（既防父子重叠，也防向 sysadmin 泄露卷内敏感空间名）。
+   */
+  async discoverMountCandidates(actorUser: UserRow): Promise<NasDiscoverMountsResponseDto> {
+    this.policy.requireAdminOrBoss(actorUser, '扫描 NAS 候选挂载卷');
+    if (!this.isEnabled()) {
+      return { allowedRoots: [], candidates: [] };
+    }
+
+    const protectedPaths = await this.getProtectedSystemPaths();
+    const existingMounts = this.db.prepare('SELECT id, name, root_path FROM nas_mounts ORDER BY id ASC').all() as {
+      id: number;
+      name: string;
+      root_path: string;
+    }[];
+    const existingResolved = new Map<number, string>();
+    for (const em of existingMounts) {
+      try {
+        existingResolved.set(em.id, await fsp.realpath(em.root_path));
+      } catch {
+        /* 离线卷回退按库内路径比对 */
+      }
+    }
+
+    const inspectDirCandidate = async (
+      realDir: string,
+      sourceRoot: string,
+      isRootItself: boolean,
+    ): Promise<NasDiscoverCandidateDto> => {
+      const base = path.basename(realDir) || realDir;
+      let alreadyMounted = false;
+      let existingMountId: number | null = null;
+      let existingMountName: string | null = null;
+      let conflictReason: string | null = null;
+
+      const targetKey = normPathKey(realDir);
+      for (const em of existingMounts) {
+        const emPaths = [em.root_path];
+        const emReal = existingResolved.get(em.id);
+        if (emReal && !emPaths.includes(emReal)) emPaths.push(emReal);
+        if (emPaths.some((p) => normPathKey(path.resolve(p)) === targetKey)) {
+          alreadyMounted = true;
+          existingMountId = em.id;
+          existingMountName = em.name;
+          break;
+        }
+        if (emPaths.some((p) => pathOverlapsBidirectional(realDir, p))) {
+          conflictReason = `与既有挂载卷「${em.name}」存在父子目录重叠`;
+        }
+      }
+
+      const sentStat = await fsp.lstat(path.join(realDir, SENTINEL_FILENAME)).catch(() => null);
+      const hasSentinel = !!sentStat && !sentStat.isSymbolicLink() && sentStat.isFile();
+
+      const { totalBytes, freeBytes } = await this.readDiskCapacityBytes(realDir);
+
+      return {
+        rootPath: realDir,
+        sourceRoot,
+        isRootItself,
+        suggestedName: base.slice(0, 60),
+        suggestedShareName: base.slice(0, 120),
+        alreadyMounted,
+        existingMountId,
+        existingMountName,
+        conflictReason,
+        hasSentinel,
+        totalBytes,
+        freeBytes,
+      };
+    };
+
+    const candidates: NasDiscoverCandidateDto[] = [];
+    const seenKeys = new Set<string>();
+    const validRoots: string[] = [];
+
+    for (const allowedRaw of this.config.nasAllowedRoots) {
+      let realAllowed: string;
+      try {
+        const st = await fsp.stat(allowedRaw);
+        if (!st.isDirectory()) continue;
+        realAllowed = await fsp.realpath(allowedRaw);
+      } catch {
+        continue;
+      }
+      if (protectedPaths.some((prot) => pathOverlapsBidirectional(realAllowed, prot))) {
+        continue;
+      }
+      if (!validRoots.includes(realAllowed)) {
+        validRoots.push(realAllowed);
+      }
+
+      const rootKey = normPathKey(realAllowed);
+      const coveredByExistingMount = existingMounts.some((em) => {
+        const emPaths = [em.root_path];
+        const emReal = existingResolved.get(em.id);
+        if (emReal && !emPaths.includes(emReal)) emPaths.push(emReal);
+        return emPaths.some((p) => isWithinOrEqual(realAllowed, p));
+      });
+      if (!seenKeys.has(rootKey)) {
+        seenKeys.add(rootKey);
+        const rootCand = await inspectDirCandidate(realAllowed, realAllowed, true);
+        candidates.push(rootCand);
+      }
+      // 若该白名单根本身已登记或位于既有父挂载卷内，绝不再展开其子目录，防止重叠与敏感目录名泄露
+      if (coveredByExistingMount) {
+        continue;
+      }
+
+      // 若该白名单根尚未作为整卷登记，扫描其一级子目录以发现批量挂载的各独立共享点
+      const dirents = await fsp.readdir(realAllowed, { withFileTypes: true }).catch(() => []);
+      let childCount = 0;
+      for (const d of dirents) {
+        if (childCount >= MAX_DISCOVER_CHILDREN_PER_ROOT) break;
+        if (d.isSymbolicLink() || !d.isDirectory()) continue;
+        if (isIgnoredEntryName(d.name)) continue;
+        const childAbs = path.join(realAllowed, d.name);
+        let childReal: string;
+        try {
+          const cst = await fsp.lstat(childAbs);
+          if (cst.isSymbolicLink() || !cst.isDirectory()) continue;
+          childReal = await fsp.realpath(childAbs);
+        } catch {
+          continue;
+        }
+        if (!isWithinOrEqual(childReal, realAllowed)) continue;
+        if (protectedPaths.some((prot) => pathOverlapsBidirectional(childReal, prot))) continue;
+        const childKey = normPathKey(childReal);
+        if (seenKeys.has(childKey)) continue;
+        seenKeys.add(childKey);
+        childCount += 1;
+        candidates.push(await inspectDirCandidate(childReal, realAllowed, false));
+      }
+    }
+
+    candidates.sort((a, b) => {
+      if (a.sourceRoot !== b.sourceRoot) return a.sourceRoot.localeCompare(b.sourceRoot, 'zh-CN');
+      if (a.isRootItself !== b.isRootItself) return a.isRootItself ? -1 : 1;
+      return a.suggestedName.localeCompare(b.suggestedName, 'zh-CN');
+    });
+
+    return { allowedRoots: validRoots, candidates };
+  }
+
+  /** 批量登记 NAS 挂载卷（逐条严格复用 createMount 与可选 createSpace 全量安全校验与审计） */
+  async batchCreateMounts(
+    actorUser: UserRow,
+    items: NasBatchMountItemInput[],
+  ): Promise<NasBatchMountsResponseDto> {
+    this.policy.requireAdminOrBoss(actorUser, '批量登记 NAS 挂载卷');
+    if (!Array.isArray(items) || items.length === 0) {
+      throw invalid('请至少选择一个待登记的挂载卷。');
+    }
+    if (items.length > MAX_BATCH_NAS_ITEMS) {
+      throw invalid(`单次最多批量登记 ${MAX_BATCH_NAS_ITEMS} 个挂载卷。`);
+    }
+
+    const created: NasBatchMountsResponseDto['created'] = [];
+    const failed: NasBatchMountsResponseDto['failed'] = [];
+
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        failed.push({ rootPath: '', name: '(无效项)', error: '请求项格式无效。' });
+        continue;
+      }
+      const name = String(item.name ?? '').trim();
+      const rootPath = String(item.rootPath ?? '').trim();
+      try {
+        const mount = await this.createMount(actorUser, {
+          name,
+          rootPath,
+          protocol: item.protocol,
+          nasHost: item.nasHost,
+          shareName: item.shareName,
+        });
+        let space: NasSpaceDto | null = null;
+        let spaceError: string | null = null;
+        if (item.autoCreateSpace !== undefined && item.autoCreateSpace !== null) {
+          if (typeof item.autoCreateSpace !== 'object' || Array.isArray(item.autoCreateSpace)) {
+            spaceError = '自动创建空间参数格式无效。';
+          } else {
+            try {
+              space = await this.createSpace(actorUser, {
+                mountId: mount.id,
+                slug: item.autoCreateSpace.slug,
+                name: item.autoCreateSpace.name,
+                relativePath: '',
+                spaceType: item.autoCreateSpace.spaceType,
+                departmentId: item.autoCreateSpace.departmentId ?? null,
+                defaultAccess: item.autoCreateSpace.defaultAccess,
+                isSensitive: item.autoCreateSpace.isSensitive,
+                description: item.autoCreateSpace.description,
+                createDirIfMissing: false,
+              });
+            } catch (se) {
+              if (se instanceof HubError) {
+                spaceError = se.message;
+              } else {
+                console.error('[nas] batchCreateMounts autoCreateSpace 异常:', se);
+                spaceError = '自动绑定目录空间失败，请稍后重试。';
+              }
+            }
+          }
+        }
+        created.push({ mount, space, spaceError });
+      } catch (e) {
+        if (e instanceof HubError) {
+          failed.push({ rootPath, name: name || rootPath, error: e.message });
+        } else {
+          console.error('[nas] batchCreateMounts createMount 异常:', e);
+          failed.push({ rootPath, name: name || rootPath, error: '登记挂载卷失败，请检查挂载状态后重试。' });
+        }
+      }
+    }
+
+    return { created, failed };
+  }
+
+  /** 批量绑定 NAS 目录空间（逐条严格复用 createSpace 全量安全校验、防重叠与审计） */
+  async batchCreateSpaces(
+    actorUser: UserRow,
+    items: NasBatchSpaceItemInput[],
+  ): Promise<NasBatchSpacesResponseDto> {
+    this.policy.requireAdminOrBoss(actorUser, '批量创建 NAS 目录空间');
+    if (!Array.isArray(items) || items.length === 0) {
+      throw invalid('请至少选择一个待绑定的目录空间。');
+    }
+    if (items.length > MAX_BATCH_NAS_ITEMS) {
+      throw invalid(`单次最多批量绑定 ${MAX_BATCH_NAS_ITEMS} 个目录空间。`);
+    }
+
+    const created: NasSpaceDto[] = [];
+    const failed: NasBatchSpacesResponseDto['failed'] = [];
+
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        failed.push({ relativePath: '', name: '(无效项)', error: '请求项格式无效。' });
+        continue;
+      }
+      const name = String(item.name ?? '').trim();
+      const relativePath = String(item.relativePath ?? '').trim();
+      try {
+        const space = await this.createSpace(actorUser, {
+          mountId: Number(item.mountId),
+          slug: item.slug,
+          name,
+          relativePath,
+          spaceType: item.spaceType,
+          departmentId: item.departmentId ?? null,
+          defaultAccess: item.defaultAccess,
+          isSensitive: item.isSensitive,
+          description: item.description,
+          createDirIfMissing: item.createDirIfMissing,
+        });
+        created.push(space);
+      } catch (e) {
+        if (e instanceof HubError) {
+          failed.push({ relativePath, name: name || relativePath, error: e.message });
+        } else {
+          console.error('[nas] batchCreateSpaces createSpace 异常:', e);
+          failed.push({ relativePath, name: name || relativePath, error: '创建目录空间失败，请稍后重试。' });
+        }
+      }
+    }
+
+    return { created, failed };
   }
 
   /** P0-2：后台浏览挂载卷子目录（对无敏感空间权限的 sysadmin 自动隐藏/拦截敏感空间目录子树） */

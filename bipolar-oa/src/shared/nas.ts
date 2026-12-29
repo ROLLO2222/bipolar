@@ -189,3 +189,77 @@ export interface NasUploadCompleteResponseDto {
   relativePath: string;
   sizeBytes: number;
 }
+
+export interface NasDiscoverCandidateDto {
+  rootPath: string;
+  sourceRoot: string;
+  isRootItself: boolean;
+  suggestedName: string;
+  suggestedShareName: string;
+  alreadyMounted: boolean;
+  existingMountId: number | null;
+  existingMountName: string | null;
+  conflictReason: string | null;
+  hasSentinel: boolean;
+  totalBytes: number | null;
+  freeBytes: number | null;
+}
+
+export interface NasDiscoverMountsResponseDto {
+  allowedRoots: string[];
+  candidates: NasDiscoverCandidateDto[];
+}
+
+export interface NasBatchMountAutoSpaceInput {
+  slug: string;
+  name: string;
+  spaceType: NasSpaceType;
+  departmentId?: number | null;
+  defaultAccess?: NasAccessLevel;
+  isSensitive?: boolean;
+  description?: string;
+}
+
+export interface NasBatchMountItemInput {
+  name: string;
+  rootPath: string;
+  protocol?: NasProtocol;
+  nasHost?: string;
+  shareName?: string;
+  autoCreateSpace?: NasBatchMountAutoSpaceInput | null;
+}
+
+export interface NasBatchMountsResponseDto {
+  created: {
+    mount: NasMountDto;
+    space: NasSpaceDto | null;
+    spaceError: string | null;
+  }[];
+  failed: {
+    rootPath: string;
+    name: string;
+    error: string;
+  }[];
+}
+
+export interface NasBatchSpaceItemInput {
+  mountId: number;
+  slug: string;
+  name: string;
+  relativePath: string;
+  spaceType: NasSpaceType;
+  departmentId?: number | null;
+  defaultAccess?: NasAccessLevel;
+  isSensitive?: boolean;
+  description?: string;
+  createDirIfMissing?: boolean;
+}
+
+export interface NasBatchSpacesResponseDto {
+  created: NasSpaceDto[];
+  failed: {
+    relativePath: string;
+    name: string;
+    error: string;
+  }[];
+}

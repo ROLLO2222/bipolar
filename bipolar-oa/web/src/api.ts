@@ -34,8 +34,13 @@ import type {
   NasAccessDenyDto,
   NasAccessGrantDto,
   NasAccessLevel,
+  NasBatchMountItemInput,
+  NasBatchMountsResponseDto,
+  NasBatchSpaceItemInput,
+  NasBatchSpacesResponseDto,
   NasDenySubjectType,
   NasDirListingDto,
+  NasDiscoverMountsResponseDto,
   NasDocxPreviewDto,
   NasEffectivePermissionDto,
   NasGrantSubjectType,
@@ -562,6 +567,9 @@ export const api = {
   // NAS 文件权限网关（挂载卷 / 动态目录空间 / 授权与拒绝 / 文件浏览预览上传下载）
   nasStatus: () => request<NasStatusDto>('GET', '/api/nas/status'),
   nasListMounts: () => request<{ mounts: NasMountDto[] }>('GET', '/api/nas/mounts'),
+  nasDiscoverMounts: () => request<NasDiscoverMountsResponseDto>('GET', '/api/nas/mounts/discover'),
+  nasBatchCreateMounts: (items: NasBatchMountItemInput[]) =>
+    request<NasBatchMountsResponseDto>('POST', '/api/nas/mounts/batch', { items }),
   nasCreateMount: (input: {
     name: string;
     rootPath: string;
@@ -584,6 +592,8 @@ export const api = {
   },
   nasListSpaces: (mode: 'accessible' | 'manage' = 'accessible') =>
     request<{ spaces: NasSpaceDto[] }>('GET', `/api/nas/spaces?mode=${mode}`),
+  nasBatchCreateSpaces: (items: NasBatchSpaceItemInput[]) =>
+    request<NasBatchSpacesResponseDto>('POST', '/api/nas/spaces/batch', { items }),
   nasCreateSpace: (input: {
     mountId: number;
     slug: string;

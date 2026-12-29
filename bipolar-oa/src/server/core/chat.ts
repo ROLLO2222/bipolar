@@ -13,7 +13,7 @@
  */
 import type { DB } from '../db.js';
 import type { Clock } from '../clock.js';
-import type { Notifier, Waiter } from './notifier.js';
+import type { AgentWaiter, Notifier, Waiter } from './notifier.js';
 import type { AuditService } from './audit.js';
 import type { PolicyEngine } from './policy.js';
 import type { AgentService } from './agents.js';
@@ -40,6 +40,7 @@ import {
 } from './errors.js';
 import type {
   Actor,
+  AgentActor,
   AgentRow,
   AuditContext,
   MachineRow,
@@ -204,6 +205,73 @@ export type ListenResult =
   | { kind: 'wake'; participantId: number }
   | { kind: 'stop'; reason: string; advice: string };
 
+export type AgentListenResult =
+  | { kind: 'idle' }
+  | { kind: 'wake' }
+  | { kind: 'stop'; reason: string; advice: string };
+
+export interface AgentListenerRow {
+  token_id: number;
+  agent_id: number;
+  session_name: string;
+  role: string;
+  listen_key: string | null;
+  listen_key_expires_at: number | null;
+  wake_cursor: number;
+  ack_cursor: number;
+  created_at: number;
+  updated_at: number;
+}
+
+export interface AgentProfileDto {
+  id: number;
+  name: string;
+  dutySummary: string;
+  isBrain: boolean;
+  departmentName: string | null;
+  positionTitle: string | null;
+  ownerDisplayName: string;
+}
+
+export interface AgentAuthorizedProjectDto {
+  slug: string;
+  name: string;
+  typeLabel: string;
+}
+
+export interface AgentProfileResult {
+  agent: AgentProfileDto;
+  defaultSessionName: string;
+  authorizedProjects: AgentAuthorizedProjectDto[];
+}
+
+export interface AgentPendingTaskDto {
+  projectSlug: string;
+  projectName: string;
+  roomId: number;
+  roomName: string;
+  participantId: string;
+  threadId: string;
+  threadTitle: string;
+  latestMessageId: number;
+}
+
+export interface AgentConnectResult {
+  agent: AgentProfileDto;
+  sessionName: string;
+  role: string;
+  listenKey: string;
+  listenUrl: string;
+  globalPaused: boolean;
+  authorizedProjectCount: number;
+  pendingTasks: AgentPendingTaskDto[];
+}
+
+export interface AgentPendingResult {
+  tasks: AgentPendingTaskDto[];
+  authorizedProjectCount: number;
+}
+
 export interface ReadThreadResult {
   thread: ThreadInfo;
   audience: string[];
@@ -239,6 +307,7 @@ function parseToJson(raw: string): ParsedTo {
 
 export class ChatService {
   private readonly wakeTimestamps = new Map<number, number[]>();
+  private readonly agentWakeTimestamps = new Map<number, number[]>();
 
   constructor(
     private readonly db: DB,
@@ -1182,6 +1251,7 @@ export class ChatService {
 
     if (!ctx?.changeSetId) {
       if (grant.subject_type === 'agent') this.notifier.wakeAgent(grant.subject_id);
+      else this.notifier.wakeAllAgents();
       for (const rid of roomIds) this.notifier.wakeRoom(rid);
       this.notifier.emit({ type: 'structure', projectId: proj.id });
       this.notifier.emit({ type: 'authz_changed' });
@@ -1275,7 +1345,14 @@ export class ChatService {
     else this.db.transaction(runWork)();
 
     if (!ctx?.changeSetId) {
-      if (input.subjectType === 'agent') this.notifier.wakeAgent(input.subjectId);
+      if (input.subjectType === 'agent') {
+        this.notifier.wakeAgent(input.subjectId);
+      } else if (input.subjectType === 'user') {
+        const userAgents = this.db
+          .prepare('SELECT id FROM agents WHERE user_id = ?')
+          .all(input.subjectId) as { id: number }[];
+        for (const ua of userAgents) this.notifier.wakeAgent(ua.id);
+      }
       if (input.resourceType === 'room') this.notifier.wakeRoom(input.resourceId);
       this.notifier.emit({ type: 'structure', projectId: proj.id });
       this.notifier.emit({ type: 'authz_changed' });
@@ -1372,6 +1449,7 @@ export class ChatService {
 
   private participantPresence(p: ParticipantRow): Presence {
     if (this.notifier.isListening(p.id)) return 'listening';
+    if (p.agent_id !== null && this.notifier.isAgentListening(p.agent_id)) return 'listening';
     if (!p.last_seen_at) return 'offline';
     const age = this.clock.now() - p.last_seen_at;
     if (age < ACTIVE_MS) return 'active';
@@ -1581,7 +1659,12 @@ export class ChatService {
     else this.db.transaction(runWork)();
 
     if (!ctx?.changeSetId) {
-      if (muted) this.notifier.wakeParticipant(participantId);
+      if (muted) {
+        this.notifier.wakeParticipant(participantId);
+        if (p.agent_id !== null) this.notifier.wakeAgent(p.agent_id);
+      } else if (p.agent_id !== null) {
+        this.notifier.wakeAgent(p.agent_id);
+      }
       if (p.current_room_id) this.notifier.emit({ type: 'room', roomId: p.current_room_id, projectId: proj.id });
       this.audit.emitChanged({ projectId: proj.id, departmentId: proj.department_id, actorUserId: actorUser.id });
     }
@@ -2678,13 +2761,20 @@ export class ChatService {
 
     // B5：事务提交后才唤醒等待者与广播 SSE
     this.notifier.wakeRoom(room.id);
+    this.notifyGlobalAgentsForMessage(
+      parsed.to,
+      participant.agent_id,
+      replyExpected && !settled.threadPausedNow && !settled.roomPausedNow,
+    );
     this.notifier.emit({ type: 'room', roomId: room.id, projectId: project.id, threadId });
     if (settled.threadPausedNow || settled.roomPausedNow) {
       this.notifier.emit({ type: 'events', projectId: project.id, roomId: room.id });
     }
 
     const recipients = parsed.members.filter((m) => m.id !== participant.id);
-    const anyListening = recipients.some((m) => m.presence === 'listening');
+    const anyListening =
+      recipients.some((m) => m.presence === 'listening') ||
+      parsed.to.a.some((aid) => aid !== participant.agent_id && this.notifier.isAgentListening(aid));
 
     return {
       thread: this.buildThreadInfo(settled.threadRow, room),
@@ -2795,13 +2885,20 @@ export class ChatService {
     })();
 
     this.notifier.wakeRoom(room.id);
+    this.notifyGlobalAgentsForMessage(
+      parsed.to,
+      participant.agent_id,
+      replyExpected && !settled.threadPausedNow && !settled.roomPausedNow,
+    );
     this.notifier.emit({ type: 'room', roomId: room.id, projectId: project.id, threadId: thread.id });
     if (settled.threadPausedNow || settled.roomPausedNow) {
       this.notifier.emit({ type: 'events', projectId: project.id, roomId: room.id });
     }
 
     const recipients = parsed.members.filter((m) => m.id !== participant.id);
-    const anyListening = recipients.some((m) => m.presence === 'listening');
+    const anyListening =
+      recipients.some((m) => m.presence === 'listening') ||
+      parsed.to.a.some((aid) => aid !== participant.agent_id && this.notifier.isAgentListening(aid));
 
     return {
       thread: this.buildThreadInfo(settled.threadRow, room),
@@ -3337,6 +3434,667 @@ export class ChatService {
   }
 
   // ---------------------------------------------------------------------------
+  // Agent 级全局监听与跨项目待办（方案 B：1 Agent = 1 全局长连接，零延迟覆盖新项目）
+  // ---------------------------------------------------------------------------
+
+  /** 仅当消息需要回复且话题/房间未当场暂停时，精准唤醒对应的全局 Agent 监听等待者 */
+  private notifyGlobalAgentsForMessage(to: ParsedTo, senderAgentId: number | null, shouldWake: boolean): void {
+    if (!shouldWake) return;
+    if (to.all) {
+      this.notifier.wakeAllAgents();
+      return;
+    }
+    const targetAgents = new Set<number>();
+    for (const aid of to.a) {
+      if (aid !== senderAgentId) targetAgents.add(aid);
+    }
+    for (const pid of to.p) {
+      const row = this.db.prepare('SELECT agent_id FROM participants WHERE id = ?').get(pid) as
+        | { agent_id: number | null }
+        | undefined;
+      if (row?.agent_id && row.agent_id !== senderAgentId) {
+        targetAgents.add(row.agent_id);
+      }
+    }
+    for (const aid of targetAgents) {
+      this.notifier.wakeAgent(aid);
+    }
+  }
+
+  private buildAgentProfileDto(actor: AgentActor): AgentProfileDto {
+    const agent = this.policy.getAgent(actor.agentId);
+    const owner = this.policy.getUser(actor.ownerUserId);
+    let departmentName: string | null = null;
+    let positionTitle: string | null = null;
+    if (agent?.membership_id) {
+      const mem = this.db
+        .prepare(
+          `SELECT m.position_title, d.name AS department_name
+             FROM memberships m JOIN departments d ON d.id = m.department_id
+            WHERE m.id = ?`,
+        )
+        .get(agent.membership_id) as { position_title: string; department_name: string } | undefined;
+      departmentName = mem?.department_name ?? null;
+      positionTitle = mem?.position_title ?? null;
+    } else if (actor.isBrain) {
+      departmentName = '总大脑 · 经营决策';
+      positionTitle = '老板总大脑';
+    }
+    return {
+      id: actor.agentId,
+      name: agent?.name ?? actor.agentName,
+      dutySummary: agent?.duty_summary ?? '',
+      isBrain: actor.isBrain,
+      departmentName,
+      positionTitle,
+      ownerDisplayName: owner?.display_name ?? actor.ownerDisplayName,
+    };
+  }
+
+  private defaultAgentSessionName(actor: AgentActor): string {
+    return actor.isBrain ? 'brain' : `worker-${actor.agentId}`;
+  }
+
+  private normalizeAgentSessionName(actor: AgentActor, raw?: string): string {
+    const cleaned = String(raw ?? '').trim() || this.defaultAgentSessionName(actor);
+    if (!SESSION_RE.test(cleaned)) {
+      throw invalid('sessionName 仅支持 1–40 位字母、数字、中文、下划线、点或连字符。');
+    }
+    return cleaned;
+  }
+
+  private projectTypeLabel(project: ProjectRow): string {
+    if (project.is_sensitive === 1) return '敏感项目';
+    if (project.project_type === 'department') return '部门项目';
+    if (project.project_type === 'company') return '全公司';
+    return '跨部门';
+  }
+
+  /**
+   * 统一可写空间过滤（P0-2 / P1-3）：
+   * - 强制要求 forWrite: true（allowed && canWrite），跳过只读停用部门项目、暂停房间、禁言参与者、被移出房间（B4）；
+   * - 按房间维度返回 (project, room, participant, roomMember)，天然支持同项目多个附加聊天室。
+   */
+  private listWritableRoomsForAgent(
+    actor: AgentActor,
+    sessionName: string,
+    projectSlugFilter?: string,
+  ): {
+    project: ProjectRow;
+    room: RoomRow;
+    participant: ParticipantRow | null;
+    roomMember: { base_read_id: number; removed_at: number | null } | null;
+    authorizedProjectCount: number;
+  }[] {
+    const slugFilter = String(projectSlugFilter ?? '').trim().toLowerCase();
+    const allProjects = this.db
+      .prepare('SELECT * FROM projects WHERE archived_at IS NULL ORDER BY id ASC')
+      .all() as ProjectRow[];
+
+    const authorizedProjects = allProjects.filter((p) => this.policy.evaluateMcpProjectAccess(actor, p).allowed);
+    const authorizedProjectCount = authorizedProjects.length;
+    const targetProjects = slugFilter ? authorizedProjects.filter((p) => p.slug === slugFilter) : authorizedProjects;
+
+    const results: {
+      project: ProjectRow;
+      room: RoomRow;
+      participant: ParticipantRow | null;
+      roomMember: { base_read_id: number; removed_at: number | null } | null;
+      authorizedProjectCount: number;
+    }[] = [];
+
+    for (const project of targetProjects) {
+      const projWrite = this.policy.evaluateMcpProjectAccess(actor, project, { forWrite: true });
+      if (!projWrite.allowed || !projWrite.canWrite) continue;
+
+      const participant =
+        (this.db
+          .prepare('SELECT * FROM participants WHERE agent_id = ? AND project_id = ? AND session_name = ?')
+          .get(actor.agentId, project.id, sessionName) as ParticipantRow | undefined) ?? null;
+
+      // 已被单项目禁言的参与者静默跳过，避免唤醒后 reply 报错打崩全局队列
+      if (participant && participant.muted === 1) continue;
+
+      const rooms = this.db
+        .prepare('SELECT * FROM rooms WHERE project_id = ? AND archived_at IS NULL AND paused = 0 ORDER BY is_default DESC, id ASC')
+        .all(project.id) as RoomRow[];
+
+      for (const room of rooms) {
+        const roomAccess = this.policy.evaluateMcpProjectAccess(actor, project, { roomId: room.id, forWrite: true });
+        if (!roomAccess.allowed || !roomAccess.canWrite) continue;
+
+        let roomMember: { base_read_id: number; removed_at: number | null } | null = null;
+        if (participant) {
+          roomMember =
+            (this.db
+              .prepare('SELECT base_read_id, removed_at FROM room_members WHERE room_id = ? AND participant_id = ?')
+              .get(room.id, participant.id) as { base_read_id: number; removed_at: number | null } | undefined) ?? null;
+          // B4：被移出的房间静默跳过，严禁自行恢复
+          if (roomMember && roomMember.removed_at !== null) continue;
+        }
+
+        results.push({ project, room, participant, roomMember, authorizedProjectCount });
+      }
+    }
+    return results;
+  }
+
+  private isMessageAddressedToAgent(
+    to: ParsedTo,
+    actor: AgentActor,
+    participant: ParticipantRow | null,
+    senderPid: number | null,
+  ): boolean {
+    if (participant && senderPid === participant.id) return false;
+    if (senderPid !== null) {
+      const sender = this.db.prepare('SELECT agent_id FROM participants WHERE id = ?').get(senderPid) as
+        | { agent_id: number | null }
+        | undefined;
+      if (sender?.agent_id === actor.agentId) return false;
+    }
+    if (to.all) return true;
+    if (to.a.includes(actor.agentId)) return true;
+    if (participant && to.p.includes(participant.id)) return true;
+    return false;
+  }
+
+  private hasAgentRepliedAfter(threadId: number, afterMsgId: number, agentId: number): boolean {
+    const row = this.db
+      .prepare(
+        `SELECT 1 FROM messages m
+           JOIN participants p ON p.id = m.sender_pid
+          WHERE m.thread_id = ? AND m.id > ? AND p.agent_id = ?
+          LIMIT 1`,
+      )
+      .get(threadId, afterMsgId, agentId);
+    return !!row;
+  }
+
+  /**
+   * 扫描 Agent 当前全部可写空间内待处理话题候选（P0-1 双游标 + P1-3 逐房间判定）：
+   * - cursorMode = 'wake'：供 /listen-agent/:key 判定新唤醒，推进 wake_cursor；
+   * - cursorMode = 'ack'：供 connect / pending 交付任务，基于 ack_cursor / thread_reads 严防漏任务与弃稿诈尸。
+   */
+  private findAgentPendingCandidates(
+    actor: AgentActor,
+    listener: AgentListenerRow,
+    opts: { projectSlug?: string; includeOpenPending?: boolean; cursorMode: 'wake' | 'ack' },
+  ): {
+    candidates: {
+      project: ProjectRow;
+      room: RoomRow;
+      participant: ParticipantRow | null;
+      thread: ThreadRow;
+      latestMessageId: number;
+    }[];
+    authorizedProjectCount: number;
+  } {
+    const writable = this.listWritableRoomsForAgent(actor, listener.session_name, opts.projectSlug);
+    const authorizedProjectCount =
+      writable.length > 0
+        ? writable[0].authorizedProjectCount
+        : (this.db.prepare('SELECT * FROM projects WHERE archived_at IS NULL').all() as ProjectRow[]).filter(
+            (p) => this.policy.evaluateMcpProjectAccess(actor, p).allowed,
+          ).length;
+
+    const candidates: {
+      project: ProjectRow;
+      room: RoomRow;
+      participant: ParticipantRow | null;
+      thread: ThreadRow;
+      latestMessageId: number;
+    }[] = [];
+
+    for (const item of writable) {
+      const openThreads = this.db
+        .prepare("SELECT * FROM threads WHERE room_id = ? AND status = 'open' ORDER BY updated_at ASC")
+        .all(item.room.id) as ThreadRow[];
+
+      for (const thread of openThreads) {
+        let sinceId: number;
+        if (item.participant && item.roomMember) {
+          const readRow = this.db
+            .prepare('SELECT last_read_id FROM thread_reads WHERE participant_id = ? AND thread_id = ?')
+            .get(item.participant.id, thread.id) as { last_read_id: number } | undefined;
+          const memberRead = readRow ? readRow.last_read_id : item.roomMember.base_read_id;
+          sinceId =
+            opts.cursorMode === 'wake'
+              ? Math.max(listener.wake_cursor, item.participant.wake_cursor, memberRead)
+              : memberRead;
+        } else {
+          sinceId = opts.cursorMode === 'wake' ? listener.wake_cursor : listener.ack_cursor;
+        }
+
+        const msgs = this.db
+          .prepare('SELECT * FROM messages WHERE thread_id = ? AND id > ? ORDER BY id ASC')
+          .all(thread.id, sinceId) as MessageRow[];
+
+        let matchedMsgId = 0;
+        for (const m of msgs) {
+          if (m.reply_expected !== 1) continue;
+          const to = parseToJson(m.to_json);
+          if (!this.isMessageAddressedToAgent(to, actor, item.participant, m.sender_pid)) continue;
+          if (this.hasAgentRepliedAfter(thread.id, m.id, actor.agentId)) continue;
+          if (m.id > matchedMsgId) matchedMsgId = m.id;
+        }
+
+        // 离线兜底：仅在 connect 启动/休眠重连或显式 includeOpenPending=true 时触发，绝不导致运行期弃稿诈尸
+        if (matchedMsgId === 0 && opts.includeOpenPending && thread.last_message_id) {
+          const lastMsg = this.db
+            .prepare('SELECT * FROM messages WHERE id = ?')
+            .get(thread.last_message_id) as MessageRow | undefined;
+          if (lastMsg && lastMsg.reply_expected === 1) {
+            const to = parseToJson(lastMsg.to_json);
+            const addressed =
+              item.participant && item.roomMember
+                ? this.isMessageAddressedToAgent(to, actor, item.participant, lastMsg.sender_pid)
+                : to.a.includes(actor.agentId) && this.isMessageAddressedToAgent(to, actor, null, lastMsg.sender_pid);
+            if (addressed && !this.hasAgentRepliedAfter(thread.id, lastMsg.id, actor.agentId)) {
+              matchedMsgId = lastMsg.id;
+            }
+          }
+        }
+
+        if (matchedMsgId > 0) {
+          candidates.push({
+            project: item.project,
+            room: item.room,
+            participant: item.participant,
+            thread,
+            latestMessageId: matchedMsgId,
+          });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.latestMessageId - b.latestMessageId);
+    return { candidates, authorizedProjectCount };
+  }
+
+  /**
+   * 内部按需加入精确目标聊天室（P1-3 / B4）：
+   * - 绝不轮换既有 participants.listen_key（不影响并存单项目监听）；
+   * - 绝不清除 room_members.removed_at；
+   * - 仅在首次创建或首次入房时返回 changed=true，由调用方在事务提交后发 SSE。
+   */
+  private ensureParticipantInRoom(
+    actor: AgentActor,
+    project: ProjectRow,
+    room: RoomRow,
+    sessionName: string,
+    role: string,
+    baseReadId: number,
+  ): { participant: ParticipantRow; changed: boolean } {
+    const now = this.clock.now();
+    let changed = false;
+
+    let participant = this.db
+      .prepare('SELECT * FROM participants WHERE agent_id = ? AND project_id = ? AND session_name = ?')
+      .get(actor.agentId, project.id, sessionName) as ParticipantRow | undefined;
+
+    if (!participant) {
+      changed = true;
+      const res = this.db
+        .prepare(
+          `INSERT INTO participants(machine_id, agent_id, project_id, session_name, role, created_at, last_seen_at, current_room_id, wake_cursor)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(actor.tokenId, actor.agentId, project.id, sessionName, role, now, now, room.id, baseReadId);
+      participant = this.db.prepare('SELECT * FROM participants WHERE id = ?').get(Number(res.lastInsertRowid)) as ParticipantRow;
+    } else {
+      this.db
+        .prepare(
+          "UPDATE participants SET role = CASE WHEN ? != '' THEN ? ELSE role END, last_seen_at = ?, current_room_id = ? WHERE id = ?",
+        )
+        .run(role, role, now, room.id, participant.id);
+      participant = this.db.prepare('SELECT * FROM participants WHERE id = ?').get(participant.id) as ParticipantRow;
+    }
+
+    const rm = this.db
+      .prepare('SELECT removed_at FROM room_members WHERE room_id = ? AND participant_id = ?')
+      .get(room.id, participant.id) as { removed_at: number | null } | undefined;
+    if (!rm) {
+      changed = true;
+      this.db
+        .prepare('INSERT INTO room_members(room_id, participant_id, joined_at, base_read_id) VALUES (?, ?, ?, ?)')
+        .run(room.id, participant.id, now, baseReadId);
+    } else if (rm.removed_at !== null) {
+      throw forbidden('你已被管理员移出此聊天室，不能自行恢复加入。');
+    }
+
+    return { participant, changed };
+  }
+
+  private collectAndAckAgentPendingTasks(
+    actor: AgentActor,
+    listener: AgentListenerRow,
+    opts: { projectSlug?: string; includeOpenPending?: boolean },
+  ): AgentPendingResult {
+    const { candidates, authorizedProjectCount } = this.findAgentPendingCandidates(actor, listener, {
+      projectSlug: opts.projectSlug,
+      includeOpenPending: opts.includeOpenPending,
+      cursorMode: 'ack',
+    });
+
+    const tasks: AgentPendingTaskDto[] = [];
+    const emittedRooms: { roomId: number; projectId: number }[] = [];
+    const now = this.clock.now();
+
+    if (candidates.length > 0) {
+      this.db.transaction(() => {
+        let maxAckId = listener.ack_cursor;
+        const upsertRead = this.db.prepare(
+          `INSERT INTO thread_reads(participant_id, thread_id, last_read_id) VALUES (?, ?, ?)
+           ON CONFLICT(participant_id, thread_id) DO UPDATE SET last_read_id = MAX(last_read_id, excluded.last_read_id)`,
+        );
+
+        for (const c of candidates) {
+          const roomMax = (
+            this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE room_id = ?').get(c.room.id) as { m: number }
+          ).m;
+          const safeBaseReadId = Math.min(roomMax, listener.ack_cursor);
+          const { participant, changed } = this.ensureParticipantInRoom(
+            actor,
+            c.project,
+            c.room,
+            listener.session_name,
+            listener.role,
+            safeBaseReadId,
+          );
+          if (changed) emittedRooms.push({ roomId: c.room.id, projectId: c.project.id });
+
+          const threadMax = (
+            this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages WHERE thread_id = ?').get(c.thread.id) as { m: number }
+          ).m;
+          const readMark = Math.max(c.latestMessageId, threadMax);
+          upsertRead.run(participant.id, c.thread.id, readMark);
+          this.db
+            .prepare('UPDATE participants SET wake_cursor = MAX(wake_cursor, ?), last_seen_at = ? WHERE id = ?')
+            .run(readMark, now, participant.id);
+
+          if (readMark > maxAckId) maxAckId = readMark;
+
+          tasks.push({
+            projectSlug: c.project.slug,
+            projectName: c.project.name,
+            roomId: c.room.id,
+            roomName: c.room.name,
+            participantId: `p${participant.id}`,
+            threadId: `t${c.thread.id}`,
+            threadTitle: c.thread.title,
+            latestMessageId: c.latestMessageId,
+          });
+        }
+
+        // P1-1：仅在全项目无过滤扫描时推进全局 ack_cursor / wake_cursor，防止单项目过滤拉取跳过其他未入房授权项目的待办消息
+        const isScopedSingleProject = Boolean(String(opts.projectSlug ?? '').trim());
+        if (isScopedSingleProject) {
+          this.db.prepare('UPDATE agent_listeners SET updated_at = ? WHERE token_id = ?').run(now, listener.token_id);
+        } else {
+          this.db
+            .prepare(
+              `UPDATE agent_listeners
+                  SET ack_cursor = MAX(ack_cursor, ?),
+                      wake_cursor = MAX(wake_cursor, ?),
+                      updated_at = ?
+                WHERE token_id = ?`,
+            )
+            .run(maxAckId, maxAckId, now, listener.token_id);
+        }
+        this.db.prepare('UPDATE machines SET last_seen_at = ? WHERE id = ?').run(now, actor.tokenId);
+      })();
+
+      for (const r of emittedRooms) {
+        this.notifier.emit({ type: 'room', roomId: r.roomId, projectId: r.projectId });
+        this.notifier.emit({ type: 'presence', roomIds: [r.roomId] });
+      }
+    } else {
+      this.db.prepare('UPDATE machines SET last_seen_at = ? WHERE id = ?').run(now, actor.tokenId);
+    }
+
+    return { tasks, authorizedProjectCount };
+  }
+
+  /** GET /api/agent/profile：返回当前令牌绑定的岗位 Agent 身份与授权项目列表 */
+  getAgentProfile(actor: McpActor): AgentProfileResult {
+    if (actor.kind !== 'agent') {
+      throw forbidden('旧兼容令牌不支持岗位身份自动识别与全局监听，请在桌面端高级选项中切换为单项目模式。');
+    }
+    const roomsRes = this.listRooms(actor);
+    return {
+      agent: this.buildAgentProfileDto(actor),
+      defaultSessionName: this.defaultAgentSessionName(actor),
+      authorizedProjects: roomsRes.projects.map(({ project }) => ({
+        slug: project.slug,
+        name: project.name,
+        typeLabel: this.projectTypeLabel(project),
+      })),
+    };
+  }
+
+  /** POST /api/agent/connect：注册/续期 Agent 级全局监听凭证（alk_）并一次性补拉离线待回复任务 */
+  connectAgentListener(
+    actor: McpActor,
+    baseUrl: string,
+    args: { sessionName?: string; role?: string; projectSlug?: string } = {},
+  ): AgentConnectResult {
+    if (actor.kind !== 'agent') {
+      throw forbidden('旧兼容令牌不支持全项目全局监听，请在桌面端高级选项中切换为单项目模式。');
+    }
+    const profile = this.buildAgentProfileDto(actor);
+    const sessionName = this.normalizeAgentSessionName(actor, args.sessionName);
+    const role = (String(args.role ?? '').trim() || profile.dutySummary || profile.positionTitle || profile.name).slice(0, 200);
+    const now = this.clock.now();
+    const listenKey = randomToken('alk_');
+
+    let listener!: AgentListenerRow;
+    let rotatedExistingKey = false;
+    this.db.transaction(() => {
+      const existing = this.db
+        .prepare('SELECT * FROM agent_listeners WHERE token_id = ?')
+        .get(actor.tokenId) as AgentListenerRow | undefined;
+      if (existing) {
+        rotatedExistingKey = Boolean(existing.listen_key);
+        this.db
+          .prepare(
+            `UPDATE agent_listeners
+                SET agent_id = ?, session_name = ?, role = ?, listen_key = ?, listen_key_expires_at = ?, updated_at = ?
+              WHERE token_id = ?`,
+          )
+          .run(actor.agentId, sessionName, role, listenKey, now + LISTEN_KEY_TTL_MS, now, actor.tokenId);
+      } else {
+        const currentMaxMsg = (
+          this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages').get() as { m: number }
+        ).m;
+        this.db
+          .prepare(
+            `INSERT INTO agent_listeners(token_id, agent_id, session_name, role, listen_key, listen_key_expires_at, wake_cursor, ack_cursor, created_at, updated_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          )
+          .run(
+            actor.tokenId,
+            actor.agentId,
+            sessionName,
+            role,
+            listenKey,
+            now + LISTEN_KEY_TTL_MS,
+            currentMaxMsg,
+            currentMaxMsg,
+            now,
+            now,
+          );
+      }
+      this.db.prepare('UPDATE machines SET last_seen_at = ? WHERE id = ?').run(now, actor.tokenId);
+      listener = this.db.prepare('SELECT * FROM agent_listeners WHERE token_id = ?').get(actor.tokenId) as AgentListenerRow;
+    })();
+
+    // P1-2：若轮换了既有活跃 listen_key，立即唤醒旧挂起连接使其 0 延迟收到 STOP（避免空挂到超时）
+    if (rotatedExistingKey) {
+      this.notifier.wakeToken(actor.tokenId);
+    }
+
+    const pendingRes = this.collectAndAckAgentPendingTasks(actor, listener, {
+      projectSlug: args.projectSlug,
+      includeOpenPending: true,
+    });
+
+    return {
+      agent: profile,
+      sessionName,
+      role,
+      listenKey,
+      listenUrl: baseUrl ? `${baseUrl.replace(/\/+$/, '')}/listen-agent/${listenKey}` : `/listen-agent/${listenKey}`,
+      globalPaused: this.getGlobalState().paused,
+      authorizedProjectCount: pendingRes.authorizedProjectCount,
+      pendingTasks: pendingRes.tasks,
+    };
+  }
+
+  /** POST /api/agent/pending：收到 WAKE 或手动触发时拉取全授权项目待回复任务并按需安全加入目标房间 */
+  getAgentPendingTasks(
+    actor: McpActor,
+    args: { sessionName?: string; role?: string; projectSlug?: string; includeOpenPending?: boolean } = {},
+  ): AgentPendingResult {
+    if (actor.kind !== 'agent') {
+      throw forbidden('旧兼容令牌不支持全局待办拉取，请切换为单项目模式。');
+    }
+    const profile = this.buildAgentProfileDto(actor);
+    const sessionName = this.normalizeAgentSessionName(actor, args.sessionName);
+    const role = (String(args.role ?? '').trim() || profile.dutySummary || profile.positionTitle || profile.name).slice(0, 200);
+    const now = this.clock.now();
+
+    let listener = this.db
+      .prepare('SELECT * FROM agent_listeners WHERE token_id = ?')
+      .get(actor.tokenId) as AgentListenerRow | undefined;
+
+    if (!listener) {
+      const currentMaxMsg = (this.db.prepare('SELECT COALESCE(MAX(id), 0) AS m FROM messages').get() as { m: number }).m;
+      this.db
+        .prepare(
+          `INSERT INTO agent_listeners(token_id, agent_id, session_name, role, wake_cursor, ack_cursor, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(actor.tokenId, actor.agentId, sessionName, role, currentMaxMsg, currentMaxMsg, now, now);
+      listener = this.db.prepare('SELECT * FROM agent_listeners WHERE token_id = ?').get(actor.tokenId) as AgentListenerRow;
+    } else if (listener.session_name !== sessionName || listener.role !== role) {
+      this.db
+        .prepare('UPDATE agent_listeners SET session_name = ?, role = ?, updated_at = ? WHERE token_id = ?')
+        .run(sessionName, role, now, actor.tokenId);
+      listener = this.db.prepare('SELECT * FROM agent_listeners WHERE token_id = ?').get(actor.tokenId) as AgentListenerRow;
+    }
+
+    return this.collectAndAckAgentPendingTasks(actor, listener, {
+      projectSlug: args.projectSlug,
+      includeOpenPending: !!args.includeOpenPending,
+    });
+  }
+
+  /**
+   * GET /listen-agent/:key：Agent 级脱敏全局长轮询（B5 + G9 + G10）：
+   * - 1 条长连接覆盖全部已授权项目及未来新授权项目；
+   * - 0 授权项目时保持正常挂起返回 idle（不误返回 STOP）；
+   * - 基于 deadline 的同步重入等待循环，杜绝 @all 误醒后的忙等与漏唤醒；
+   * - 绝不泄露任何项目名、话题标题或数量。
+   */
+  async listenAgent(key: string, signal?: AbortSignal): Promise<AgentListenResult> {
+    const resolveValid = (): { actor: AgentActor; listener: AgentListenerRow } | { stop: string } => {
+      const row = this.db
+        .prepare('SELECT * FROM agent_listeners WHERE listen_key = ?')
+        .get(key) as AgentListenerRow | undefined;
+      if (!row || !row.listen_key) return { stop: '监听凭证无效或已轮换。' };
+      if (row.listen_key_expires_at !== null && row.listen_key_expires_at <= this.clock.now()) {
+        return { stop: '监听凭证已过期，请重新连接获取新凭证。' };
+      }
+      const auth = this.agents.revalidateTokenById(row.token_id);
+      if (!auth.actor) return { stop: auth.reason ?? '接入令牌已撤销或失效。' };
+      if (auth.actor.kind !== 'agent' || auth.actor.agentId !== row.agent_id) {
+        return { stop: '监听身份归属不匹配。' };
+      }
+      if (this.getGlobalState().paused) return { stop: '系统已全局暂停。' };
+      return { actor: auth.actor, listener: row };
+    };
+
+    const checkAndRecordWake = (actor: AgentActor, listener: AgentListenerRow, maxMsgId: number): AgentListenResult => {
+      const now = this.clock.now();
+      const limits = this.getGlobalLimits();
+      const cutoff = now - 3600_000;
+      const list = (this.agentWakeTimestamps.get(actor.agentId) ?? []).filter((ts) => ts > cutoff);
+      if (list.length >= limits.wakePerHour) {
+        this.recordGuardEvent('G10', 'wake_cap', `Agent「${actor.agentName}」触发每小时自动唤醒上限`, {
+          departmentId: actor.departmentId,
+        });
+        return { kind: 'stop', reason: `1 小时内自动唤醒已达上限（${limits.wakePerHour} 次）。`, advice: STOP_AND_TELL_USER };
+      }
+      list.push(now);
+      this.agentWakeTimestamps.set(actor.agentId, list);
+      this.db
+        .prepare('UPDATE agent_listeners SET wake_cursor = MAX(wake_cursor, ?), updated_at = ? WHERE token_id = ?')
+        .run(maxMsgId, now, listener.token_id);
+      this.db.prepare('UPDATE machines SET last_seen_at = ? WHERE id = ?').run(now, actor.tokenId);
+      return { kind: 'wake' };
+    };
+
+    const holdMs = this.opts.waitMaxSeconds * 1000;
+    const deadline = this.clock.now() + holdMs;
+
+    while (!signal?.aborted) {
+      const st = resolveValid();
+      if ('stop' in st) return { kind: 'stop', reason: st.stop, advice: STOP_AND_TELL_USER };
+
+      const { candidates } = this.findAgentPendingCandidates(st.actor, st.listener, { cursorMode: 'wake' });
+      if (candidates.length > 0) {
+        const maxMsgId = candidates[candidates.length - 1].latestMessageId;
+        return checkAndRecordWake(st.actor, st.listener, maxMsgId);
+      }
+
+      const remainingMs = deadline - this.clock.now();
+      if (remainingMs <= 0) {
+        this.db.prepare('UPDATE machines SET last_seen_at = ? WHERE id = ?').run(this.clock.now(), st.actor.tokenId);
+        return { kind: 'idle' };
+      }
+
+      const joinedRoomIds = (
+        this.db
+          .prepare(
+            `SELECT DISTINCT rm.room_id FROM room_members rm
+               JOIN participants p ON p.id = rm.participant_id
+              WHERE p.agent_id = ? AND rm.removed_at IS NULL`,
+          )
+          .all(st.actor.agentId) as { room_id: number }[]
+      ).map((r) => r.room_id);
+
+      await new Promise<void>((resolve) => {
+        if (signal?.aborted) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          this.clock.clearTimeout(timer);
+          signal?.removeEventListener('abort', done);
+          this.notifier.removeAgentWaiter(waiter);
+          resolve();
+        };
+        const waiter: AgentWaiter = {
+          agentId: st.actor.agentId,
+          tokenId: st.actor.tokenId,
+          userId: st.actor.ownerUserId,
+          departmentId: st.actor.departmentId,
+          roomIds: new Set(joinedRoomIds),
+          wake: done,
+        };
+        this.notifier.addAgentWaiter(waiter);
+        const timer = this.clock.setTimeout(done, remainingMs);
+        signal?.addEventListener('abort', done, { once: true });
+      });
+    }
+
+    return { kind: 'idle' };
+  }
+
+  // ---------------------------------------------------------------------------
   // 人类网页端聊天室读写、话题控制与实名发言（P04 / P05 / P06）
   // ---------------------------------------------------------------------------
 
@@ -3386,7 +4144,8 @@ export class ChatService {
         positionTitle: null,
       };
       if (this.policy.evaluateMcpProjectAccess(fakeActor, project, { roomId }).allowed) {
-        availableTargets.push({ ref: `@${a.name}`, label: `@${a.name}（未加入，加入后可见）`, kind: 'agent' });
+        const listeningHint = this.notifier.isAgentListening(a.id) ? '（全局监听中，@即自动加入）' : '（未加入，加入后可见）';
+        availableTargets.push({ ref: `@${a.name}`, label: `@${a.name}${listeningHint}`, kind: 'agent' });
       }
     }
 
@@ -3525,6 +4284,7 @@ export class ChatService {
     })();
 
     this.notifier.wakeRoom(roomId);
+    this.notifyGlobalAgentsForMessage(parsed.to, null, replyExpected && room.paused === 0);
     this.notifier.emit({ type: 'room', roomId, projectId: project.id, threadId });
     return this.getThreadDetail(actorUser.id, threadId);
   }
@@ -3600,6 +4360,7 @@ export class ChatService {
     })();
 
     this.notifier.wakeRoom(room.id);
+    this.notifyGlobalAgentsForMessage(parsed.to, null, replyExpected && room.paused === 0);
     this.notifier.emit({ type: 'room', roomId: room.id, projectId: project.id, threadId });
     return this.getThreadDetail(actorUser.id, threadId);
   }
@@ -3669,6 +4430,9 @@ export class ChatService {
     })();
 
     this.notifier.wakeRoom(room.id);
+    if (action === 'continue' || action === 'reopen') {
+      this.notifier.wakeAllAgents();
+    }
     this.notifier.emit({ type: 'room', roomId: room.id, projectId: project.id, threadId });
     return this.getThreadDetail(actorUser.id, threadId);
   }
@@ -3715,14 +4479,49 @@ export class ChatService {
     ).c;
 
     const listeningIds = this.notifier.listeningIds();
+    const countedAgentIds = new Set<number>();
     let listening = 0;
     if (listeningIds.length > 0) {
       const lph = listeningIds.map(() => '?').join(',');
-      listening = (
-        this.db
-          .prepare(`SELECT COUNT(*) AS c FROM participants WHERE id IN (${lph}) AND project_id IN (${ph})`)
-          .get(...listeningIds, ...readableIds) as { c: number }
-      ).c;
+      const rows = this.db
+        .prepare(`SELECT id, agent_id FROM participants WHERE id IN (${lph}) AND project_id IN (${ph})`)
+        .all(...listeningIds, ...readableIds) as { id: number; agent_id: number | null }[];
+      listening = rows.length;
+      for (const r of rows) {
+        if (r.agent_id !== null) countedAgentIds.add(r.agent_id);
+      }
+    }
+    const globalListeningAgents = this.notifier.listeningAgentIds();
+    if (globalListeningAgents.length > 0) {
+      const readableProjects = this.db
+        .prepare(`SELECT * FROM projects WHERE id IN (${ph}) AND archived_at IS NULL`)
+        .all(...readableIds) as ProjectRow[];
+      for (const aid of globalListeningAgents) {
+        if (countedAgentIds.has(aid)) continue;
+        const ag = this.policy.getAgent(aid);
+        if (!ag || ag.status !== 'active') continue;
+        const fakeActor: McpActor = {
+          kind: 'agent',
+          tokenId: 0,
+          tokenName: '',
+          tokenLabel: '',
+          purpose: 'interactive',
+          agentId: ag.id,
+          agentName: ag.name,
+          isBrain: ag.is_brain === 1,
+          allowDelegate: ag.allow_delegate === 1,
+          ownerUserId: ag.user_id,
+          ownerRole: 'employee',
+          ownerDisplayName: '',
+          membershipId: ag.membership_id,
+          departmentId: null,
+          positionTitle: null,
+        };
+        if (readableProjects.some((p) => this.policy.evaluateMcpProjectAccess(fakeActor, p).allowed)) {
+          listening += 1;
+          countedAgentIds.add(aid);
+        }
+      }
     }
 
     let wakesToday = 0;
@@ -3731,6 +4530,11 @@ export class ChatService {
         | { project_id: number }
         | undefined;
       if (p && readableIds.includes(p.project_id)) {
+        wakesToday += list.filter((ts) => ts >= dayStart).length;
+      }
+    }
+    for (const [aid, list] of this.agentWakeTimestamps) {
+      if (viewer.role === 'boss' || countedAgentIds.has(aid)) {
         wakesToday += list.filter((ts) => ts >= dayStart).length;
       }
     }
@@ -4008,6 +4812,7 @@ export class ChatService {
             .prepare('SELECT d.name AS dept_name FROM memberships m JOIN departments d ON d.id = m.department_id WHERE m.id = ?')
             .get(a.membership_id) as { dept_name: string } | undefined)
         : undefined;
+      const isGlobalListening = this.notifier.isAgentListening(a.id);
       const node: FlowNodeDto = {
         id: `agent-${a.id}`,
         participantId: null,
@@ -4017,10 +4822,10 @@ export class ChatService {
         departmentName: mem?.dept_name ?? (a.is_brain === 1 ? '总大脑 · 经营决策' : '协作部门'),
         ownerDisplayName: owner?.display_name ?? '员工',
         dutySummary: a.duty_summary || '已授权协作',
-        presence: 'offline',
-        status: 'waiting',
-        statusLabel: '待接入',
-        currentSummary: '已获本项目授权，等待该岗位 Agent 加入聊天室',
+        presence: isGlobalListening ? 'listening' : 'offline',
+        status: isGlobalListening ? 'working' : 'waiting',
+        statusLabel: isGlobalListening ? '全局待命' : '待接入',
+        currentSummary: isGlobalListening ? '已开启全局监听，@ 点名后将自动接入并响应' : '已获本项目授权，等待该岗位 Agent 加入聊天室',
         latestMessage: null,
         latestMessageAt: null,
         streakUsed: 0,

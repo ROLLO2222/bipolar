@@ -306,12 +306,19 @@ export class OrgService {
         .all(deptId) as { id: number }[];
       for (const a of agents) affectedAgentIds.push(a.id);
 
-      // 清理该部门 Agent 的活跃监听密钥，迫使其立即失效
+      // 清理该部门 Agent 的活跃监听密钥，迫使其立即失效（恢复后必须重用 Bearer 鉴权）
       if (affectedAgentIds.length > 0) {
+        const placeholders = affectedAgentIds.map(() => '?').join(',');
         this.db
           .prepare(
             `UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL
-              WHERE agent_id IN (${affectedAgentIds.map(() => '?').join(',')})`,
+              WHERE agent_id IN (${placeholders})`,
+          )
+          .run(...affectedAgentIds);
+        this.db
+          .prepare(
+            `UPDATE agent_listeners SET listen_key = NULL, listen_key_expires_at = NULL
+              WHERE agent_id IN (${placeholders})`,
           )
           .run(...affectedAgentIds);
       }
@@ -667,6 +674,7 @@ export class OrgService {
               .run(now, b.id);
             this.db.prepare('UPDATE machines SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL').run(now, b.id);
             this.db.prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?').run(b.id);
+            this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(b.id);
           }
         }
         this.db
@@ -793,6 +801,7 @@ export class OrgService {
           this.db
             .prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?')
             .run(b.id);
+          this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(b.id);
         }
       }
 
@@ -878,6 +887,7 @@ export class OrgService {
         revokedAgentIds.push(a.id);
         this.db.prepare('UPDATE machines SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL').run(now, a.id);
         this.db.prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?').run(a.id);
+        this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(a.id);
       }
 
       // 若为内置 admin，永久撤销全部 is_legacy = 1 旧令牌（B2）
@@ -1014,6 +1024,16 @@ export class OrgService {
         )
         .run(passwordHash, now, userId);
       this.db.prepare('DELETE FROM sessions WHERE user_id = ?').run(userId);
+      // 重置密码后废除该员工全部 Agent 现有监听密钥，防止改密恢复后旧监听密钥复活
+      if (agentIds.length > 0) {
+        const placeholders = agentIds.map(() => '?').join(',');
+        this.db
+          .prepare(`UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id IN (${placeholders})`)
+          .run(...agentIds);
+        this.db
+          .prepare(`UPDATE agent_listeners SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id IN (${placeholders})`)
+          .run(...agentIds);
+      }
       this.db
         .prepare(
           `UPDATE change_sets
@@ -1254,6 +1274,7 @@ export class OrgService {
         this.db
           .prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?')
           .run(a.id);
+        this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(a.id);
         this.db
           .prepare(
             `UPDATE change_sets

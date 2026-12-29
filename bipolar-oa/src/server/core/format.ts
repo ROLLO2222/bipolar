@@ -6,6 +6,7 @@
 import { PRESENCE_LABEL } from '../../shared/agent.js';
 import { RULE_NAMES } from './errors.js';
 import type {
+  AgentListenResult,
   AiMessage,
   InboxResult,
   JoinResult,
@@ -101,6 +102,13 @@ export function formatListen(r: ListenResult): string {
   if (r.kind === 'idle') return 'idle';
   if (r.kind === 'stop') return `STOP：${r.reason}${r.advice}`;
   return `WAKE p${r.participantId}：有新消息需要你处理。现在调用 check_inbox(participant_id="p${r.participantId}") 查看并处理，然后重新运行这条监听命令。`;
+}
+
+/** B5：/listen-agent/:key 严格脱敏最小信号，绝不泄露任何项目名、话题标题或数量 */
+export function formatAgentListen(r: AgentListenResult): string {
+  if (r.kind === 'idle') return 'idle';
+  if (r.kind === 'stop') return `STOP：${r.reason}${r.advice}`;
+  return 'WAKE';
 }
 
 export function formatJoin(r: JoinResult, listen?: { url: string; holdSeconds: number }): string {

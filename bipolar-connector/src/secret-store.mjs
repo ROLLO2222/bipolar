@@ -4,6 +4,7 @@
  * - 纯 Node Headless 环境下以 0o600 文件权限原子落盘，绝不破坏由 Electron 加密的既有密文；
  * - 日志文件按单文件 2MB 自动轮转保留最近 3 份，写入与推送前统一剥离 Bearer / tok_ / lk_ / X-Connector-Secret。
  */
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -12,9 +13,14 @@ export function redactSecrets(input) {
   let text = String(input ?? '');
   text = text.replace(/Bearer\s+[A-Za-z0-9._~+/=-]{6,}/gi, 'Bearer [已脱敏]');
   text = text.replace(/\btok_[A-Za-z0-9_-]{6,}/g, 'tok_[已脱敏]');
+  text = text.replace(/\boa_[A-Za-z0-9_-]{6,}/g, 'oa_[已脱敏]');
   text = text.replace(/(\/listen\/)lk_[A-Za-z0-9_-]{6,}/g, '$1lk_[已脱敏]');
-  text = text.replace(/\blk_[A-Za-z0-9_-]{12,}/g, 'lk_[已脱敏]');
+  text = text.replace(/(\/listen-agent\/)alk_[A-Za-z0-9_-]{6,}/g, '$1alk_[已脱敏]');
+  text = text.replace(/\b(?:a?lk)_[A-Za-z0-9_-]{12,}/g, 'lk_[已脱敏]');
   text = text.replace(/(X-Connector-Secret\s*[:=]\s*)[A-Za-z0-9._~+/=-]{6,}/gi, '$1[已脱敏]');
+  text = text.replace(/(\b(?:set-cookie|cookie|x-desktop-internal-secret)\s*[:=])[^\r\n]*/gi, '$1 [已脱敏]');
+  text = text.replace(/(bipolar_oa_session=)[^;\s,]+/gi, '$1[已脱敏]');
+  text = text.replace(/(\/media\/)[a-f0-9]{16,}/gi, '$1[已脱敏]');
   return text;
 }
 
@@ -22,14 +28,19 @@ export function redactSecrets(input) {
 export function writeFileAtomic(filePath, content) {
   const dir = path.dirname(filePath);
   fs.mkdirSync(dir, { recursive: true });
-  const tmp = `${filePath}.tmp.${process.pid}.${Date.now()}`;
-  fs.writeFileSync(tmp, content, { encoding: 'utf8', mode: 0o600 });
+  const tmp = `${filePath}.tmp.${randomUUID()}`;
+  const fd = fs.openSync(tmp, 'wx', 0o600);
   try {
-    fs.chmodSync(tmp, 0o600);
-  } catch {
-    /* Windows 无 POSIX chmod，忽略 */
+    try {
+      fs.writeFileSync(fd, content);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, filePath);
+  } catch (err) {
+    fs.rmSync(tmp, { force: true });
+    throw err;
   }
-  fs.renameSync(tmp, filePath);
 }
 
 /**

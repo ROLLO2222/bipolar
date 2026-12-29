@@ -17,7 +17,8 @@ import type { BipolarService } from '../core/service.js';
 import { createMcpServer } from '../mcp/tools.js';
 import { createApiRouter } from './api.js';
 import { COOKIE_NAME, parseCookie } from './auth.js';
-import { formatListen } from '../core/format.js';
+import { formatAgentListen, formatListen } from '../core/format.js';
+import { HubError } from '../core/errors.js';
 
 export interface CreateAppOptions {
   /** 测试或自定义场景可提供动态端口基址（生产环境强制固定 config.publicUrl） */
@@ -142,7 +143,7 @@ export function createApp(service: BipolarService, opts: CreateAppOptions = {}):
     }
   });
 
-  // 5. 脱敏后台监听端点（/listen/:key，B5 绝不泄露话题标题）
+  // 5. 脱敏后台监听端点（/listen/:key 与 /listen-agent/:key，B5 绝不泄露话题标题与数量）
   app.get('/listen/:key', async (req, res) => {
     const listenTimeoutMs = Math.max(120_000, (service.config.waitMaxSeconds + 30) * 1000);
     req.setTimeout(listenTimeoutMs);
@@ -158,6 +159,106 @@ export function createApp(service: BipolarService, opts: CreateAppOptions = {}):
       if (!res.writableEnded) {
         res.status(500).end('STOP：监听服务发生内部错误，请稍后重试。');
       }
+    }
+  });
+
+  app.get('/listen-agent/:key', async (req, res) => {
+    const listenTimeoutMs = Math.max(120_000, (service.config.waitMaxSeconds + 30) * 1000);
+    req.setTimeout(listenTimeoutMs);
+    res.setTimeout(listenTimeoutMs);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+    const ac = new AbortController();
+    req.on('close', () => ac.abort());
+    try {
+      const result = await service.chat.listenAgent(String(req.params.key), ac.signal);
+      if (!res.writableEnded) res.end(formatAgentListen(result));
+    } catch {
+      if (!res.writableEnded) {
+        res.status(500).end('STOP：监听服务发生内部错误，请稍后重试。');
+      }
+    }
+  });
+
+  // 5b. Agent 级全局接入与身份接口（挂载于 /api Cookie 路由之前，强制 Bearer Token 鉴权 + verifyOrigin）
+  const authenticateAgentEndpoint = (req: Request, res: Response) => {
+    res.setHeader('Cache-Control', 'no-store');
+    const authHeader = req.headers.authorization ?? '';
+    const match = /^Bearer\s+(.+)$/i.exec(authHeader.trim());
+    const rawToken = match?.[1]?.trim();
+    const auth = service.agents.authenticateBearerToken(rawToken);
+    if (!auth.actor) {
+      res.status(401).json({ code: 'agent_auth_failed', error: auth.reason ?? '无效或已撤销的 Agent 令牌。' });
+      return null;
+    }
+    if (auth.actor.kind !== 'agent') {
+      res.status(403).json({
+        code: 'legacy_token_unsupported',
+        error: '旧兼容令牌不支持全项目全局监听，请在桌面端高级选项中切换为单项目模式。',
+      });
+      return null;
+    }
+    return auth.actor;
+  };
+
+  const handleAgentEndpointError = (res: Response, err: unknown) => {
+    if (err instanceof HubError) {
+      const status =
+        err.code === 'unauthorized'
+          ? 401
+          : err.code === 'forbidden'
+            ? 403
+            : err.code === 'not_found'
+              ? 404
+              : err.code === 'conflict'
+                ? 409
+                : 400;
+      res.status(status).json({ code: err.code, error: err.message });
+      return;
+    }
+    res.status(500).json({ code: 'internal_error', error: 'Agent 接口处理失败，请稍后重试。' });
+  };
+
+  app.get('/api/agent/profile', (req, res) => {
+    const actor = authenticateAgentEndpoint(req, res);
+    if (!actor) return;
+    try {
+      res.json(service.chat.getAgentProfile(actor));
+    } catch (err) {
+      handleAgentEndpointError(res, err);
+    }
+  });
+
+  app.post('/api/agent/connect', verifyOrigin, (req, res) => {
+    const actor = authenticateAgentEndpoint(req, res);
+    if (!actor) return;
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const result = service.chat.connectAgentListener(actor, getTrustedBaseUrl(), {
+        sessionName: typeof body.sessionName === 'string' ? body.sessionName : undefined,
+        role: typeof body.role === 'string' ? body.role : undefined,
+        projectSlug: typeof body.projectSlug === 'string' ? body.projectSlug : undefined,
+      });
+      res.json(result);
+    } catch (err) {
+      handleAgentEndpointError(res, err);
+    }
+  });
+
+  app.post('/api/agent/pending', verifyOrigin, (req, res) => {
+    const actor = authenticateAgentEndpoint(req, res);
+    if (!actor) return;
+    try {
+      const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
+      const result = service.chat.getAgentPendingTasks(actor, {
+        sessionName: typeof body.sessionName === 'string' ? body.sessionName : undefined,
+        role: typeof body.role === 'string' ? body.role : undefined,
+        projectSlug: typeof body.projectSlug === 'string' ? body.projectSlug : undefined,
+        includeOpenPending: body.includeOpenPending === true,
+      });
+      res.json(result);
+    } catch (err) {
+      handleAgentEndpointError(res, err);
     }
   });
 

@@ -21,7 +21,7 @@ import { LEGACY_THREAD_AI_STREAK } from './core/limits.js';
 import { hashPasswordSync } from './crypto.js';
 
 export type DB = Database.Database;
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 const BASE_SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -226,6 +226,20 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_active_brain
 CREATE UNIQUE INDEX IF NOT EXISTS idx_agents_active_membership
   ON agents(membership_id) WHERE membership_id IS NOT NULL AND status = 'active';
 CREATE INDEX IF NOT EXISTS idx_agents_user ON agents(user_id, status);
+
+CREATE TABLE IF NOT EXISTS agent_listeners (
+  token_id INTEGER PRIMARY KEY REFERENCES machines(id),
+  agent_id INTEGER NOT NULL REFERENCES agents(id),
+  session_name TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT '',
+  listen_key TEXT UNIQUE,
+  listen_key_expires_at INTEGER,
+  wake_cursor INTEGER NOT NULL DEFAULT 0,
+  ack_cursor INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_agent_listeners_agent ON agent_listeners(agent_id);
 
 CREATE TABLE IF NOT EXISTS access_grants (
   id INTEGER PRIMARY KEY,

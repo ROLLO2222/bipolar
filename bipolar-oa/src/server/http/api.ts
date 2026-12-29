@@ -24,6 +24,8 @@ import type {
 } from '../../shared/codedeck.js';
 import type {
   NasAccessLevel,
+  NasBatchMountItemInput,
+  NasBatchSpaceItemInput,
   NasDenySubjectType,
   NasGrantSubjectType,
   NasProtocol,
@@ -1228,6 +1230,22 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     }),
   );
 
+  router.get(
+    '/nas/mounts/discover',
+    asyncHandler(async (req, res) => {
+      res.json(await service.nas.discoverMountCandidates(req.user!));
+    }),
+  );
+
+  router.post(
+    '/nas/mounts/batch',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as { items?: NasBatchMountItemInput[] };
+      const result = await service.nas.batchCreateMounts(req.user!, body.items ?? []);
+      res.status(201).json(result);
+    }),
+  );
+
   router.post(
     '/nas/mounts',
     asyncHandler(async (req, res) => {
@@ -1278,6 +1296,15 @@ export function createApiRouter(service: BipolarService, getBaseUrl: () => strin
     asyncHandler(async (req, res) => {
       const mode = req.query.mode === 'manage' ? 'manage' : 'accessible';
       res.json({ spaces: await service.nas.listSpaces(req.user!, mode) });
+    }),
+  );
+
+  router.post(
+    '/nas/spaces/batch',
+    asyncHandler(async (req, res) => {
+      const body = (req.body ?? {}) as { items?: NasBatchSpaceItemInput[] };
+      const result = await service.nas.batchCreateSpaces(req.user!, body.items ?? []);
+      res.status(201).json(result);
     }),
   );
 

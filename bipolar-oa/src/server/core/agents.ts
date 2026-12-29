@@ -62,6 +62,9 @@ export class AgentService {
     if (tokenLast?.ls && (lastSeenAt === null || tokenLast.ls > lastSeenAt)) {
       lastSeenAt = tokenLast.ls;
     }
+    if (this.notifier.isAgentListening(agentId)) {
+      return { presence: 'listening', lastSeenAt };
+    }
     if (lastSeenAt === null) return { presence: 'offline', lastSeenAt: null };
     const age = this.clock.now() - lastSeenAt;
     if (age < ACTIVE_MS) return { presence: 'active', lastSeenAt };
@@ -390,6 +393,7 @@ export class AgentService {
         // B6：切换总大脑时立即撤销原总大脑全部令牌并作废待批变更单
         this.db.prepare('UPDATE machines SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL').run(now, old.id);
         this.db.prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?').run(old.id);
+        this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(old.id);
         this.db
           .prepare(
             `UPDATE change_sets
@@ -444,6 +448,7 @@ export class AgentService {
         .run(now, agentId);
       this.db.prepare('UPDATE machines SET revoked_at = ? WHERE agent_id = ? AND revoked_at IS NULL').run(now, agentId);
       this.db.prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE agent_id = ?').run(agentId);
+      this.db.prepare('DELETE FROM agent_listeners WHERE agent_id = ?').run(agentId);
       this.db
         .prepare(
           `UPDATE change_sets
@@ -657,6 +662,7 @@ export class AgentService {
       this.db
         .prepare('UPDATE participants SET listen_key = NULL, listen_key_expires_at = NULL WHERE listen_token_id = ?')
         .run(tokenId);
+      this.db.prepare('DELETE FROM agent_listeners WHERE token_id = ?').run(tokenId);
       // 若存在由此令牌提交的待批变更单，自动作废（B7 审批前复核也会再次阻断）
       this.db
         .prepare(

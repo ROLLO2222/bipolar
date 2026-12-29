@@ -3,14 +3,22 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>Bipolar Connector · 多 Session 精准唤醒</title>
+  <title>Bipolar · 员工工作台</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
 <body>
+  <div class="window-drag-strip" aria-hidden="true"></div>
   <div class="app-shell" id="appShell">
-    <!-- 左栏：308px 液态玻璃侧栏 -->
+    <nav class="rail glass-layer" aria-label="工作区">
+      <button id="navAgent" class="rail-item" aria-pressed="true">会话</button>
+      <button id="navNas" class="rail-item" aria-pressed="false">资料库</button>
+      <div class="rail-bottom">
+        <button id="navMcp" class="rail-item" title="配置本机 MCP">MCP</button>
+        <button type="button" class="icon-btn" id="btnThemeToggle" title="切换浅色 / 暗夜主题" aria-label="切换浅色或暗夜主题"></button>
+      </div>
+    </nav>
+    <!-- 左栏：328px 液态玻璃侧栏 -->
     <aside class="sidebar glass-layer" id="sidebar" aria-label="专职会话绑定列表">
-      <div class="window-drag-strip" aria-hidden="true"></div>
 
       <header class="sidebar-brand">
         <img class="brand-logo" src="/brand-logo.png" alt="Bipolar Connector" width="38" height="38" />
@@ -21,7 +29,6 @@
         <div class="brand-actions no-drag">
           <button type="button" class="icon-btn" id="btnAddBinding" title="新增绑定" aria-label="新增绑定"></button>
           <button type="button" class="icon-btn" id="btnEnvCheck" title="环境自检与设置" aria-label="环境自检与设置"></button>
-          <button type="button" class="icon-btn" id="btnThemeToggle" title="切换浅色 / 暗夜主题" aria-label="切换浅色或暗夜主题"></button>
         </div>
       </header>
 
@@ -70,14 +77,13 @@
             <span class="crypto-icon" id="cryptoIcon" aria-hidden="true"></span>
             <span id="cryptoBadgeText">本地 0600 保护</span>
           </span>
-          <span class="version-text mono tabular-nums" id="appVersion">v1.0.0</span>
+          <span class="version-text mono tabular-nums" id="appVersion">v1.1.0</span>
         </div>
       </footer>
     </aside>
 
     <!-- 右栏：主控台玻璃浮舱 -->
     <main class="main-panel glass-layer" id="mainPanel">
-      <div class="window-drag-strip main-drag-strip" aria-hidden="true"></div>
 
       <!-- 空状态 -->
       <section class="empty-state" id="emptyState">
@@ -107,18 +113,19 @@
 
             <div class="detail-meta-grid">
               <div class="meta-cell">
-                <span class="meta-label">项目 / 身份</span>
+                <span class="meta-label">监听范围 / 身份</span>
                 <div class="meta-value">
-                  <span class="mono" id="detailProject">—</span>
+                  <span id="detailProject">—</span>
                   <span class="meta-sep">/</span>
                   <span class="mono" id="detailParticipant">未接入</span>
                 </div>
+                <div class="meta-sub is-hidden" id="detailLastTask"></div>
               </div>
               <div class="meta-cell">
                 <span class="meta-label">客户端 / 锁定 Session</span>
                 <div class="meta-value">
                   <span class="tool-badge" id="detailToolBadge">CODEX</span>
-                  <span class="mono meta-session" id="detailSessionId">待初始化</span>
+                  <span class="meta-session" id="detailSessionId">待初始化</span>
                   <button type="button" class="mini-icon-btn" id="btnCopySessionId" title="复制 Session ID" aria-label="复制 Session ID"></button>
                 </div>
               </div>
@@ -148,6 +155,37 @@
           <span class="alert-text" id="detailErrorText"></span>
         </div>
 
+        <div class="work-row">
+          <button class="btn btn-glass btn-xs" id="openMcp">配置本机 MCP</button>
+          <button class="btn btn-glass btn-xs" id="copyResume">复制终端接管命令</button>
+        </div>
+        <section class="context-card">
+          <div class="work-row">
+            <button class="context-title" id="threadToggle" aria-expanded="true" aria-controls="threadBody">当前话题</button>
+            <span id="threadBadge" class="tag"></span>
+            <button id="refreshThread" class="btn btn-glass btn-xs">刷新上下文</button>
+          </div>
+          <div id="threadBody"></div>
+        </section>
+
+        <!-- 最近本地 NAS 协作结果卡（仅当 runtime.lastLocalTask 存在时展示） -->
+        <section class="local-task-card is-hidden" id="localTaskCard" aria-label="本地 NAS 资料协作结果">
+          <div class="local-task-header">
+            <div class="local-task-title-wrap">
+              <span class="local-task-title">本地资料协作</span>
+              <span class="tag mono" id="localTaskTarget">—</span>
+              <span class="status-chip" id="localTaskStatus">执行中</span>
+            </div>
+            <div class="local-task-actions">
+              <button type="button" class="btn btn-glass btn-xs" id="btnCopyLocalTask">复制结果</button>
+              <button type="button" class="btn btn-ghost btn-xs" id="btnCloseLocalTask">关闭卡片</button>
+            </div>
+          </div>
+          <div class="local-task-instruction caption" id="localTaskInstruction"></div>
+          <div class="form-error is-hidden" id="localTaskError" role="alert"></div>
+          <pre class="local-task-output mono" id="localTaskOutput"></pre>
+        </section>
+
         <!-- 待员工审核草稿卡（仅当 pendingDraft 存在时高亮展示） -->
         <section class="draft-card is-hidden" id="draftCard" aria-label="待员工审核回复草稿">
           <div class="draft-header">
@@ -171,7 +209,27 @@
           ></textarea>
         </section>
 
-        <!-- 人工指导意见重跑区 -->
+        <div class="work-row">
+          <div class="scanner-segmented">
+            <button id="guidanceMode" class="seg-btn is-active">意见重跑</button>
+            <button id="directMode" class="seg-btn">直接人工回复</button>
+          </div>
+          <button id="suggestUser" class="btn btn-tonal btn-xs is-hidden">切换为实名员工回复以解除暂停</button>
+        </div>
+        <form id="directForm" class="is-hidden">
+          <div class="work-row">
+            <select id="replyMode" aria-label="回复身份"><option value="user">员工本人实名</option><option value="agent">代当前 Agent</option></select>
+            <input id="replyTo" placeholder="收件人，默认全部" aria-label="收件人" />
+            <label><input type="checkbox" id="expected" checked /> 需要回复</label>
+            <label id="clearLabel"><input type="checkbox" id="clearDraft" /> 清除同话题草稿</label>
+          </div>
+          <textarea id="replyBody" rows="3" required placeholder="直接发送到当前话题…" aria-label="回复正文"></textarea>
+          <div class="work-row">
+            <span id="replyHint" class="caption grow"></span>
+            <button type="button" id="replyLogin" class="btn btn-tonal btn-xs">登录 OA</button>
+            <button class="btn btn-primary btn-compact" id="directSubmit">发送回复</button>
+          </div>
+        </form>
         <form class="guidance-bar" id="guidanceForm">
           <div class="guidance-input-wrap">
             <span class="guidance-icon" id="guidanceIcon" aria-hidden="true"></span>
@@ -203,38 +261,165 @@
         </section>
       </section>
     </main>
+    <section class="nas-login glass-layer is-hidden" id="nasLogin">
+      <form class="login-card form-stack" id="loginForm" autocomplete="off">
+        <img src="/brand-logo.png" alt="" width="48" height="48" />
+        <h2>登录员工工作台</h2>
+        <p class="caption" id="loginHint"></p>
+        <div class="field"><label for="loginUrl">OA 服务地址</label><input id="loginUrl" type="url" required placeholder="https://oa.example.com" /></div>
+        <div class="field"><label for="loginName">员工账号</label><input id="loginName" required /></div>
+        <div class="field"><label for="loginPassword">密码</label><input type="password" id="loginPassword" autocomplete="off" required /></div>
+        <button class="btn btn-primary" id="loginButton">登录 OA</button>
+        <div class="form-error is-hidden" id="loginError" role="alert"></div>
+      </form>
+    </section>
+    <aside id="nasSidebar" class="sidebar glass-layer is-hidden" aria-label="资料空间">
+      <div class="identity"><strong id="employee"></strong><span id="departments" class="caption"></span></div>
+      <div class="work-row">
+        <button class="btn btn-glass btn-xs" id="refreshAccount">刷新会话</button>
+        <button class="btn btn-ghost btn-xs" id="logout">退出登录</button>
+      </div>
+      <div class="section-caption">我的空间<span id="spaceCount"></span></div>
+      <div id="spaces"></div>
+    </aside>
+    <section class="main-panel glass-layer is-hidden" id="library">
+      <div id="passwordGate" class="empty-state is-hidden">
+        <h2>请先完成首次改密</h2>
+        <p class="caption">在浏览器中修改密码后，刷新会话或重新登录。</p>
+        <button id="openOa" class="btn btn-primary">在浏览器打开 OA 完成首次改密</button>
+      </div>
+      <div id="finder">
+        <header class="work-row">
+          <h2 class="grow" id="spaceName">部门资料库</h2>
+          <button class="btn btn-glass btn-compact" id="refreshFiles">刷新</button>
+          <button class="btn btn-glass btn-compact" id="mkdir" disabled>新建文件夹</button>
+          <button class="btn btn-primary btn-compact" id="upload" disabled>上传文件</button>
+          <input type="file" multiple hidden id="browserPicker" />
+        </header>
+        <div class="work-row">
+          <div id="crumbs" class="work-row grow"></div>
+          <input type="search" id="fileSearch" placeholder="搜索此文件夹" aria-label="筛选文件" />
+          <div class="scanner-segmented">
+            <button class="seg-btn is-active" id="listMode">列表</button><button class="seg-btn" id="gridMode">网格</button>
+          </div>
+        </div>
+        <div class="file-head"><span>名称</span><span>大小</span><span>修改时间</span></div>
+        <div id="files" role="list"></div>
+        <div id="fileActions" class="work-row"></div>
+        <div id="dropZone" class="is-hidden">松开以上传到当前目录</div>
+      </div>
+      <aside id="previewDrawer" class="is-hidden" aria-label="文件预览">
+        <div class="work-row"><strong id="previewName" class="grow"></strong><button id="closePreview" class="btn btn-glass btn-xs">关闭预览</button></div>
+        <div id="previewContent"></div><div id="previewActions" class="work-row"></div>
+      </aside>
+      <details id="transfers" class="is-hidden" open>
+        <summary id="transferTitle"></summary>
+        <div id="transferList"></div>
+        <button id="clearTransfers" class="btn btn-glass btn-xs">清理已结束任务</button>
+      </details>
+    </section>
   </div>
 
-  <!-- 模态框 1：新增 / 编辑绑定 -->
+  <div id="nameModal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="nameTitle">
+    <form class="modal-card modal-compact" id="nameForm">
+      <header class="modal-header"><h2 id="nameTitle" class="modal-title"></h2></header>
+      <div class="modal-body field"><input id="entryName" aria-label="名称" required /></div>
+      <footer class="modal-footer"><button type="button" id="cancelName" class="btn btn-glass">取消</button><button class="btn btn-primary">确定</button></footer>
+    </form>
+  </div>
+  <div id="mcpModal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="mcpTitle">
+    <section class="modal-card modal-wide">
+      <header class="modal-header"><h2 id="mcpTitle" class="modal-title">配置本机 MCP</h2><button class="btn btn-glass btn-xs" id="closeMcp">关闭</button></header>
+      <div class="modal-body form-stack">
+        <div class="field"><label for="mcpBinding">使用已保存的 Agent 绑定</label><select id="mcpBinding"></select></div>
+        <div id="mcpTargets" class="form-stack"></div>
+        <p class="caption">现有文件将备份为同目录下的 .bipolar-bak。配置中包含访问令牌，请勿分享文件或备份。</p>
+      </div>
+    </section>
+  </div>
+
+  <div id="nasAgentModal" class="modal-backdrop is-hidden" role="dialog" aria-modal="true" aria-labelledby="nasAgentModalTitle">
+    <form class="modal-card modal-wide" id="nasAgentForm" novalidate>
+      <header class="modal-header">
+        <div>
+          <h2 id="nasAgentModalTitle" class="modal-title">交给本地 Agent 处理</h2>
+          <p class="modal-subtitle">在本地专职会话中按需读取该 NAS 资料，不会向 OA 聊天室发言</p>
+        </div>
+        <button type="button" class="icon-btn" id="btnCloseNasAgentModal" aria-label="关闭弹窗"></button>
+      </header>
+      <div class="modal-body form-stack">
+        <div class="nas-agent-target">
+          <span class="tag" id="nasAgentTargetKind">文件</span>
+          <span class="mono nas-agent-target-path" id="nasAgentTargetPath">—</span>
+        </div>
+
+        <div class="field">
+          <div class="label-row">
+            <label for="nasAgentBinding">选择本机专职会话</label>
+            <button type="button" class="btn btn-tonal btn-xs is-hidden" id="btnNasAgentNewBinding">去新增专职绑定</button>
+          </div>
+          <select id="nasAgentBinding"></select>
+          <div class="field-inline-feedback is-warn is-hidden" id="nasAgentBindingHint" role="status"></div>
+        </div>
+
+        <div class="sync-mcp-box is-hidden" id="nasAgentSyncMcpWrap">
+          <label class="checkbox-row">
+            <input type="checkbox" id="nasAgentSyncMcp" checked />
+            <span id="nasAgentSyncMcpLabel">启动前自动为该客户端补齐 Bipolar OA MCP 配置</span>
+          </label>
+          <span class="field-hint">检测到本机该客户端尚未配置或地址不一致，勾选后将先写入配置再启动任务。</span>
+        </div>
+
+        <div class="field">
+          <label for="nasAgentInstruction">处理指令</label>
+          <div class="prompt-chip-row">
+            <button type="button" class="prompt-chip" id="btnPromptSummary">提炼核心要点与结论</button>
+            <button type="button" class="prompt-chip" id="btnPromptSpec">核对数据与规格清单</button>
+            <button type="button" class="prompt-chip" id="btnPromptList">梳理目录下相关资料</button>
+          </div>
+          <textarea id="nasAgentInstruction" rows="4" placeholder="请描述你希望 Agent 如何分析或处理该 NAS 资源…" required></textarea>
+        </div>
+
+        <div class="form-error is-hidden" id="nasAgentFormError" role="alert"></div>
+
+        <footer class="modal-footer">
+          <button type="button" class="btn btn-glass" id="btnCancelNasAgentModal">取消</button>
+          <button type="submit" class="btn btn-primary" id="btnSubmitNasAgent">立即交给 Agent 处理</button>
+        </footer>
+      </div>
+    </form>
+  </div>
+
+  <!-- 模态框 1：新增 / 编辑绑定（2 步极简主流程 + 折叠高级选项） -->
   <div class="modal-backdrop is-hidden" id="bindingModal" role="dialog" aria-modal="true" aria-labelledby="bindingModalTitle">
     <div class="modal-card modal-wide">
       <header class="modal-header">
         <div>
           <h2 class="modal-title" id="bindingModalTitle">新增专职 Session 绑定</h2>
-          <p class="modal-subtitle">连接 Bipolar OA 岗位身份与本机唯一专职工作会话</p>
+          <p class="modal-subtitle">2 步完成：验证 OA 岗位身份，绑定本机唯一专职工作会话</p>
         </div>
         <button type="button" class="icon-btn" id="btnCloseBindingModal" aria-label="关闭弹窗"></button>
       </header>
 
       <div class="modal-body">
-        <!-- 一键粘贴导入 OA 连接配置 JSON -->
+        <!-- 顶部折叠区：一键粘贴导入 OA 连接配置 JSON（默认折叠） -->
         <section class="json-import-box">
-          <button type="button" class="json-import-toggle" id="btnToggleJsonImport" aria-expanded="true">
+          <button type="button" class="json-import-toggle" id="btnToggleJsonImport" aria-expanded="false">
             <span class="json-import-title-wrap">
               <span class="json-import-icon" id="jsonImportIcon" aria-hidden="true"></span>
               <span>一键粘贴导入 OA 连接配置 JSON</span>
             </span>
             <span class="json-import-chevron" id="jsonImportChevron" aria-hidden="true"></span>
           </button>
-          <div class="json-import-panel" id="jsonImportPanel">
+          <div class="json-import-panel is-hidden" id="jsonImportPanel">
             <textarea
               id="jsonImportInput"
               class="mono"
               rows="3"
-              placeholder='粘贴从 Bipolar OA「我的 Agent」复制的 JSON（含 oaUrl、oaToken、oaSessionName、oaRole、label）'
+              placeholder='粘贴从 Bipolar OA「我的 Agent」复制的 JSON（含 oaUrl、oaToken、label 等）'
             ></textarea>
             <div class="json-import-footer">
-              <span class="field-hint" id="jsonImportHint">支持自动解析并填充下方表单字段</span>
+              <span class="field-hint" id="jsonImportHint">解析成功后将自动验证并识别岗位身份</span>
               <button type="button" class="btn btn-tonal btn-compact" id="btnApplyJsonImport">解析并填表</button>
             </div>
           </div>
@@ -243,125 +428,257 @@
         <form id="bindForm" class="form-stack" novalidate>
           <input type="hidden" id="fieldId" name="id" />
 
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="fieldOaUrl">OA 服务地址</label>
-              <input id="fieldOaUrl" name="oaUrl" type="url" class="mono" placeholder="http://127.0.0.1:8787" required />
+          <!-- 步骤 1 · 连接 OA 岗位身份 -->
+          <section class="modal-step" aria-labelledby="step1Title">
+            <div class="step-header">
+              <span class="step-badge" aria-hidden="true">1</span>
+              <div class="step-meta">
+                <h3 class="step-title" id="step1Title">连接 OA 岗位身份</h3>
+                <span class="step-desc">选择已登录账号下的岗位一键绑定，或手动填写地址与令牌</span>
+              </div>
             </div>
-            <div class="field">
-              <label for="fieldLabel">显示名称</label>
-              <input id="fieldLabel" name="label" type="text" placeholder="如：设计部 · 出图专职会话" required />
-            </div>
-          </div>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="fieldOaToken">OA Agent 令牌</label>
-              <button type="button" class="btn btn-glass btn-xs" id="btnFetchProjects">自动拉取授权项目</button>
+            <div class="bind-mode-switch" role="tablist" aria-label="身份接入方式" id="authModeSwitch">
+              <button type="button" class="bind-mode-btn" id="btnAuthModeAccount" role="tab" aria-selected="false">
+                从已登录账号选岗位（免填令牌）
+              </button>
+              <button type="button" class="bind-mode-btn is-active" id="btnAuthModeManual" role="tab" aria-selected="true">
+                手动填写地址与令牌
+              </button>
             </div>
-            <input id="fieldOaToken" name="oaToken" type="password" class="mono" autocomplete="off" placeholder="粘贴 Bearer Token（如 tok_...）" />
-            <span class="field-hint" id="oaTokenHint">令牌将经系统钥匙串或本地 0600 权限受控保存，绝不明文回显。</span>
-          </div>
 
-          <div class="field is-hidden" id="projectPickerWrap">
-            <label for="projectPicker">已授权项目快捷选择</label>
-            <select id="projectPicker"></select>
-          </div>
-
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="fieldProjectSlug">项目 slug</label>
-              <input id="fieldProjectSlug" name="projectSlug" type="text" class="mono" placeholder="如：down-jacket-26w" required />
+            <!-- 免 Token：从已登录账号选岗位 -->
+            <div class="account-agent-pane is-hidden" id="accountAgentPane">
+              <div class="account-identity-bar">
+                <span class="account-identity-badge" id="accountIdentityBadge">—</span>
+                <button type="button" class="btn btn-glass btn-xs" id="btnRefreshMyAgents">刷新岗位</button>
+              </div>
+              <div class="field">
+                <label for="fieldAccountAgent">选择我的岗位 Agent</label>
+                <select id="fieldAccountAgent"></select>
+                <span class="field-hint">保存时将自动为该岗位签发本机专用令牌并加密存储，无需手动复制粘贴。</span>
+                <div class="field-inline-feedback is-hidden" id="accountAgentFeedback" role="alert"></div>
+                <div class="field-inline-feedback is-warn is-hidden" id="accountAgentDupWarn" role="status"></div>
+              </div>
             </div>
-            <div class="field">
-              <label for="fieldOaSessionName">OA 会话名</label>
-              <input id="fieldOaSessionName" name="oaSessionName" type="text" class="mono" placeholder="如：auto-design" required />
-            </div>
-          </div>
 
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="fieldOaRole">岗位职责</label>
-              <input id="fieldOaRole" name="oaRole" type="text" placeholder="如：羽绒服视觉出图专职" required />
-            </div>
-            <div class="field">
-              <label for="fieldTool">客户端工具</label>
-              <select id="fieldTool" name="tool">
-                <option value="codex">Codex CLI / App</option>
-                <option value="claude">Claude Code CLI</option>
-                <option value="agy">Antigravity CLI (agy)</option>
-                <option value="pi">Pi Agent CLI</option>
-              </select>
-            </div>
-          </div>
+            <!-- 手动填写 URL 与令牌 -->
+            <div class="manual-auth-pane" id="manualAuthPane">
+              <div class="field">
+                <label for="fieldOaUrl">OA 服务地址</label>
+                <input id="fieldOaUrl" name="oaUrl" type="url" class="mono" placeholder="http://127.0.0.1:8787" />
+              </div>
 
-          <div class="form-grid-2">
-            <div class="field">
-              <label for="fieldAutoReply">执行模式</label>
-              <select id="fieldAutoReply" name="autoReply">
-                <option value="true">自动回群（执行完成直接回复）</option>
-                <option value="false">人工审核草稿（审核后发送）</option>
-              </select>
+              <div class="field">
+                <div class="label-row">
+                  <label for="fieldOaToken">OA Agent 令牌</label>
+                  <button type="button" class="btn btn-tonal btn-xs" id="btnVerifyProfile">验证并识别身份</button>
+                </div>
+                <input id="fieldOaToken" name="oaToken" type="password" class="mono" autocomplete="off" placeholder="粘贴 Bearer Token（如 tok_...）" />
+                <span class="field-hint" id="oaTokenHint">令牌将经系统钥匙串或本地 0600 权限受控保存，绝不明文回显。</span>
+                <div class="field-inline-feedback is-hidden" id="fetchProjectsFeedback" role="alert"></div>
+              </div>
+
+              <!-- 岗位身份识别卡 -->
+              <div class="agent-profile-card is-hidden" id="agentProfileCard" role="status" aria-live="polite">
+                <div class="agent-profile-top">
+                  <span class="agent-profile-icon" id="agentProfileIcon" aria-hidden="true"></span>
+                  <div class="agent-profile-main">
+                    <div class="agent-profile-name-row">
+                      <span class="agent-profile-name" id="agentProfileName">—</span>
+                      <span class="agent-profile-badge" id="agentProfileBadge">—</span>
+                    </div>
+                    <div class="agent-profile-sub" id="agentProfileSub">—</div>
+                  </div>
+                </div>
+                <div class="agent-profile-note is-hidden" id="agentProfileNote"></div>
+              </div>
             </div>
-            <div class="field">
-              <label for="fieldTimeoutSec">单次超时秒数（30–600）</label>
-              <input id="fieldTimeoutSec" name="timeoutSec" type="number" min="30" max="600" step="10" value="180" class="tabular-nums" />
+
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="fieldLabel">显示名称</label>
+                <input id="fieldLabel" name="label" type="text" placeholder="如：设计部 · 出图专职会话" required />
+              </div>
+              <div class="field">
+                <label for="fieldAutoReply">执行模式</label>
+                <select id="fieldAutoReply" name="autoReply">
+                  <option value="true">自动回群（执行完成直接回复）</option>
+                  <option value="false">人工审核草稿（审核后发送）</option>
+                </select>
+              </div>
             </div>
-          </div>
+          </section>
 
-          <div class="field">
-            <label for="fieldCwd">工作目录（cwd）</label>
-            <div class="input-with-btn">
-              <input id="fieldCwd" name="cwd" type="text" class="mono" placeholder="/path/to/workspace" required />
-              <button type="button" class="btn btn-glass btn-compact is-hidden" id="btnPickDir">选择目录</button>
+          <!-- 步骤 2 · 绑定本机专职 Session -->
+          <section class="modal-step" aria-labelledby="step2Title">
+            <div class="step-header">
+              <span class="step-badge" aria-hidden="true">2</span>
+              <div class="step-meta">
+                <h3 class="step-title" id="step2Title">绑定本机专职 Session</h3>
+                <span class="step-desc">点选已有会话即可自动关联工作目录，员工日常其他会话互不干扰</span>
+              </div>
             </div>
-          </div>
 
-          <div class="field">
-            <label for="fieldAgentSessionId">锁定 Session ID（留空则在首次唤醒时自动创建）</label>
-            <input id="fieldAgentSessionId" name="agentSessionId" type="text" class="mono" placeholder="仅限字母、数字、点、下划线与短横线" />
-          </div>
+            <div class="bind-mode-switch" role="tablist" aria-label="Session 绑定方式">
+              <button type="button" class="bind-mode-btn is-active" id="btnBindModeExisting" role="tab" aria-selected="true">
+                绑定已有 Session（推荐）
+              </button>
+              <button type="button" class="bind-mode-btn" id="btnBindModeNew" role="tab" aria-selected="false">
+                新建空白会话 / 其他工具
+              </button>
+            </div>
 
-          <label class="checkbox-row">
-            <input type="checkbox" id="fieldEnabled" name="enabled" checked />
-            <span>保存后立即开启 OA 实时监听</span>
-          </label>
+            <!-- 已有 Session 模式 -->
+            <div class="bind-mode-pane" id="existingSessionPane">
+              <div class="scanner-box">
+                <div class="scanner-header">
+                  <div class="scanner-header-left">
+                    <div class="scanner-segmented" role="tablist" aria-label="选择本机工具">
+                      <button type="button" class="seg-btn is-active" id="btnScannerCodex" role="tab" aria-selected="true">
+                        Codex <span class="seg-count" id="scannerCodexCount">0</span>
+                      </button>
+                      <button type="button" class="seg-btn" id="btnScannerClaude" role="tab" aria-selected="false">
+                        Claude <span class="seg-count" id="scannerClaudeCount">0</span>
+                      </button>
+                    </div>
+                  </div>
+                  <button type="button" class="btn btn-glass btn-xs" id="btnScanSessions">刷新扫描</button>
+                </div>
 
-          <!-- 本机已有 Session 三级筛选区（先选 Codex / Claude → 再选工作目录 → 最后选该目录下的 Session） -->
-          <section class="scanner-box">
-            <div class="scanner-header">
-              <div class="scanner-header-left">
-                <span class="scanner-title">按目录选用本机 Session</span>
-                <div class="scanner-segmented" role="tablist" aria-label="选择本机工具">
-                  <button type="button" class="seg-btn is-active" id="btnScannerCodex" role="tab" aria-selected="true">
-                    Codex <span class="seg-count" id="scannerCodexCount">0</span>
-                  </button>
-                  <button type="button" class="seg-btn" id="btnScannerClaude" role="tab" aria-selected="false">
-                    Claude <span class="seg-count" id="scannerClaudeCount">0</span>
-                  </button>
+                <div class="scanner-filter-row">
+                  <input id="scannerDirFilter" type="text" class="scanner-search" placeholder="筛选项目目录名或路径关键词…" autocomplete="off" />
+                </div>
+
+                <div class="scanner-columns">
+                  <div class="scanner-col scanner-col-dirs">
+                    <div class="scanner-col-label">
+                      <span>项目目录</span>
+                      <span class="scanner-col-meta tabular-nums" id="scannerDirMeta">0 个目录</span>
+                    </div>
+                    <div class="scanner-dir-list" id="localSessionDirs"></div>
+                  </div>
+                  <div class="scanner-col scanner-col-sessions">
+                    <div class="scanner-col-label">
+                      <span>真实对话 Session</span>
+                      <span class="scanner-col-meta tabular-nums" id="scannerSessionMeta">0 条</span>
+                    </div>
+                    <div class="scanner-list" id="localSessionsList"></div>
+                  </div>
                 </div>
               </div>
-              <button type="button" class="btn btn-glass btn-xs" id="btnScanSessions">刷新扫描</button>
-            </div>
 
-            <div class="scanner-filter-row">
-              <input id="scannerDirFilter" type="text" class="scanner-search" placeholder="筛选目录名或路径关键词…" autocomplete="off" />
-            </div>
-
-            <div class="scanner-columns">
-              <div class="scanner-col scanner-col-dirs">
-                <div class="scanner-col-label">
-                  <span>1. 选择项目目录</span>
-                  <span class="scanner-col-meta" id="scannerDirMeta">0 个目录</span>
+              <!-- 只读已选会话摘要条 -->
+              <div class="selected-session-summary is-hidden" id="selectedSessionSummary" aria-live="polite">
+                <span class="summary-check-icon" id="selectedSessionIcon" aria-hidden="true"></span>
+                <div class="summary-main">
+                  <div class="summary-top">
+                    <span class="tool-badge tool-codex" id="selectedSessionTool">CODEX</span>
+                    <span class="summary-title" id="selectedSessionTitle">—</span>
+                    <span class="summary-origin-badge is-hidden" id="selectedSessionOrigin">历史已绑定</span>
+                  </div>
+                  <div class="summary-sub mono">
+                    <span class="summary-cwd" id="selectedSessionCwd">—</span>
+                    <span class="meta-sep">·</span>
+                    <span class="summary-sid" id="selectedSessionSid">—</span>
+                  </div>
                 </div>
-                <div class="scanner-dir-list" id="localSessionDirs"></div>
               </div>
-              <div class="scanner-col scanner-col-sessions">
-                <div class="scanner-col-label">
-                  <span>2. 选择该目录下的 Session</span>
-                  <span class="scanner-col-meta" id="scannerSessionMeta">0 条</span>
+            </div>
+
+            <!-- 新建空白会话 / 其他工具模式 -->
+            <div class="bind-mode-pane is-hidden" id="newSessionPane">
+              <div class="new-session-box">
+                <div class="field">
+                  <label for="fieldTool">客户端工具</label>
+                  <select id="fieldTool" name="tool">
+                    <option value="codex">Codex CLI / App</option>
+                    <option value="claude">Claude Code CLI</option>
+                    <option value="agy">Antigravity CLI (agy)</option>
+                    <option value="pi">Pi Agent CLI</option>
+                  </select>
                 </div>
-                <div class="scanner-list" id="localSessionsList"></div>
+
+                <div class="field">
+                  <label for="fieldCwd">工作目录（cwd）</label>
+                  <div class="input-with-btn">
+                    <input id="fieldCwd" name="cwd" type="text" class="mono" placeholder="/path/to/workspace" />
+                    <button type="button" class="btn btn-glass btn-compact is-hidden" id="btnPickDir">选择目录</button>
+                  </div>
+                </div>
+
+                <div class="field">
+                  <label for="fieldAgentSessionId">可选恢复 Session ID（仅需接管已有 agy / pi 会话时填写，留空则首次唤醒自动创建）</label>
+                  <input id="fieldAgentSessionId" name="agentSessionId" type="text" class="mono" placeholder="留空自动创建；仅限字母、数字、点、下划线与短横线" />
+                </div>
+              </div>
+            </div>
+
+            <div class="sync-mcp-box is-hidden" id="syncMcpWrap">
+              <label class="checkbox-row">
+                <input type="checkbox" id="fieldSyncMcp" checked />
+                <span id="fieldSyncMcpLabel">保存时同步将该岗位 OA MCP（含部门 NAS 权限）写入本机配置</span>
+              </label>
+              <span class="field-hint">将同步写入本机对应客户端的 bipolar-oa MCP 配置（原文件备份为 .bipolar-bak）。</span>
+            </div>
+          </section>
+
+          <!-- 底部折叠区：高级选项（默认折叠） -->
+          <section class="advanced-box">
+            <button type="button" class="json-import-toggle" id="btnToggleAdvanced" aria-expanded="false">
+              <span class="json-import-title-wrap">
+                <span class="advanced-icon" id="advancedIcon" aria-hidden="true"></span>
+                <span>高级选项</span>
+                <span class="advanced-summary" id="advancedSummary">全项目接活 · 默认参数</span>
+              </span>
+              <span class="json-import-chevron" id="advancedChevron" aria-hidden="true"></span>
+            </button>
+            <div class="advanced-panel is-hidden" id="advancedPanel">
+              <div class="field">
+                <label for="fieldScopeMode">监听范围</label>
+                <select id="fieldScopeMode" name="scopeMode">
+                  <option value="all">全部已授权项目（推荐，新项目自动接活）</option>
+                  <option value="single">仅限定单个项目（兼容模式）</option>
+                </select>
+              </div>
+
+              <div class="single-project-fields is-hidden" id="singleProjectFields">
+                <div class="field is-hidden" id="projectPickerWrap">
+                  <label for="projectPicker">已授权项目快捷选择</label>
+                  <select id="projectPicker"></select>
+                </div>
+                <div class="field">
+                  <div class="label-row">
+                    <label for="fieldProjectSlug">项目 slug</label>
+                    <button type="button" class="btn btn-glass btn-xs" id="btnFetchProjects">拉取项目列表</button>
+                  </div>
+                  <input id="fieldProjectSlug" name="projectSlug" type="text" class="mono" placeholder="如：down-jacket-26w" />
+                  <div class="field-inline-feedback is-hidden" id="singleProjectFeedback" role="alert"></div>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="fieldOaSessionName">OA 会话名</label>
+                  <input id="fieldOaSessionName" name="oaSessionName" type="text" class="mono" placeholder="自动识别或默认 worker" />
+                </div>
+                <div class="field">
+                  <label for="fieldOaRole">岗位职责</label>
+                  <input id="fieldOaRole" name="oaRole" type="text" placeholder="自动识别或填写职责说明" />
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="fieldTimeoutSec">单次超时秒数（30–600）</label>
+                  <input id="fieldTimeoutSec" name="timeoutSec" type="number" min="30" max="600" step="10" value="180" class="tabular-nums" />
+                </div>
+                <div class="field field-checkbox-align">
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="fieldEnabled" name="enabled" checked />
+                    <span>保存后立即开启 OA 实时监听</span>
+                  </label>
+                </div>
               </div>
             </div>
           </section>
